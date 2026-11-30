@@ -41,8 +41,8 @@ import org.springframework.stereotype.Service;
  * key on external_order_id and the row is rejected on every sync.
  *
  * This finds central's row by the table's own unique key (external_order_id, plus result_type / document_type), so
- * the van row can be synced onto it like a normal update. The van's vanSerialNo / vanID are written only when
- * central's row has no key yet; a key central already has is left as it is.
+ * the van row can be synced onto it like a normal update. Whichever of vanSerialNo / vanID central's row is missing
+ * is filled from the van (both when both are missing); a value central already has is left as it is.
  *
  * Only the three diagnostic tables in TABLE_KEYS are handled; every other table syncs as before.
  */
@@ -68,6 +68,18 @@ public class VanKeyFallback {
 
 	private static final Set<String> VALID_SCHEMAS = Set.of("db_iemr");
 
+	/** Which van key columns the update writes onto central's row. */
+	enum KeyWrite {
+		/** Central's key is kept as it is. */
+		NONE,
+		/** Central has no key: vanSerialNo and vanID are both written. */
+		BOTH,
+		/** Central has a vanSerialNo but no vanID: only vanID is written. */
+		VAN_ID,
+		/** Central has a vanID but no vanSerialNo: only vanSerialNo is written. */
+		VAN_SERIAL_NO
+	}
+
 	enum Status {
 		/** Table not covered, or the van row lacks its key values: sync goes on as before. */
 		NOT_APPLICABLE,
@@ -81,22 +93,27 @@ public class VanKeyFallback {
 
 	/**
 	 * @param centralId id of central's row (FOUND)
-	 * @param writeKey  true when central's row has no key yet and takes the van's vanSerialNo / vanID
+	 * @param keyWrite  which of the van's vanSerialNo / vanID central's row takes
 	 * @param keyText   the business key, for logs and messages
 	 */
-	record Outcome(Status status, Object centralId, boolean writeKey, String keyText, String reason) {
-		static final Outcome NOT_APPLICABLE = new Outcome(Status.NOT_APPLICABLE, null, false, null, null);
+	record Outcome(Status status, Object centralId, KeyWrite keyWrite, String keyText, String reason) {
+		static final Outcome NOT_APPLICABLE = new Outcome(Status.NOT_APPLICABLE, null, KeyWrite.NONE, null, null);
 
 		static Outcome notFound(String keyText) {
-			return new Outcome(Status.NOT_FOUND, null, false, keyText, null);
+			return new Outcome(Status.NOT_FOUND, null, KeyWrite.NONE, keyText, null);
 		}
 
-		static Outcome found(Object centralId, boolean writeKey, String keyText) {
-			return new Outcome(Status.FOUND, centralId, writeKey, keyText, null);
+		static Outcome found(Object centralId, KeyWrite keyWrite, String keyText) {
+			return new Outcome(Status.FOUND, centralId, keyWrite, keyText, null);
 		}
 
 		static Outcome refused(String keyText, String reason) {
-			return new Outcome(Status.REFUSED, null, false, keyText, reason);
+			return new Outcome(Status.REFUSED, null, KeyWrite.NONE, keyText, reason);
+		}
+
+		/** True when any van key column is written onto central's row. */
+		boolean writeKey() {
+			return keyWrite != KeyWrite.NONE;
 		}
 	}
 
@@ -159,65 +176,92 @@ public class VanKeyFallback {
 					candidates.size() + " rows on central match " + keyText + "; cannot tell which one is this van's");
 
 		Map<String, Object> central = candidates.get(0);
-		boolean writeKey = canTakeKey(central, vanID, adoptCentralRows)
-				&& !keyUsedByAnotherRow(table, vanSerialNo, vanID, central.get("id"));
-		return Outcome.found(central.get("id"), writeKey, keyText);
+		KeyWrite keyWrite = keyToWrite(central, adoptCentralRows);
+		// the key central's row would end up with must not already belong to another row
+		Object resultingSerialNo = keyWrite == KeyWrite.VAN_ID ? central.get(VAN_SERIAL_NO) : vanSerialNo;
+		Object resultingVanID = keyWrite == KeyWrite.VAN_SERIAL_NO ? central.get(VAN_ID) : vanID;
+		if (keyWrite != KeyWrite.NONE
+				&& keyUsedByAnotherRow(table, resultingSerialNo, resultingVanID, central.get("id")))
+			keyWrite = KeyWrite.NONE;
+		return Outcome.found(central.get("id"), keyWrite, keyText);
 	}
 
 	/**
 	 * The normal sync UPDATE (same data columns, same values), matched on central's id instead of the van key.
-	 * vanSerialNo / vanID are set only with writeKey, to the exact key the next upload looks up (the van's row ID and
-	 * VanID), and then only while the row still has no key (another upload may have given it one meanwhile). Without
-	 * writeKey central's own key stays as it is.
+	 * BOTH sets vanSerialNo / vanID to the van's row ID and VanID; VAN_ID / VAN_SERIAL_NO set only that column. Each
+	 * is written only while central's column is still NULL (another upload may have filled it meanwhile). With NONE
+	 * central's own key stays as it is.
 	 */
-	public String updateQuery(String schemaName, String tableName, List<String> serverColumns, boolean writeKey) {
+	public String updateQuery(String schemaName, String tableName, List<String> serverColumns, KeyWrite keyWrite) {
 		StringBuilder set = new StringBuilder();
 		for (String column : serverColumns) {
 			if (!isVanKeyColumn(column))
 				set.append(set.length() == 0 ? "" : ", ").append(column.trim()).append(" = ?");
 		}
-		if (writeKey)
+		String query = "UPDATE " + table(schemaName, tableName) + " SET ";
+		switch (keyWrite) {
+		case BOTH:
 			set.append(set.length() == 0 ? "" : ", ").append("vanSerialNo = ?, vanID = ?");
-		String query = "UPDATE " + table(schemaName, tableName) + " SET " + set + " WHERE id = ?";
-		return writeKey ? query + " AND vanSerialNo IS NULL" : query;
+			return query + set + " WHERE id = ? AND vanSerialNo IS NULL AND vanID IS NULL";
+		case VAN_SERIAL_NO:
+			set.append(set.length() == 0 ? "" : ", ").append("vanSerialNo = ?");
+			return query + set + " WHERE id = ? AND vanSerialNo IS NULL";
+		case VAN_ID:
+			set.append(set.length() == 0 ? "" : ", ").append("vanID = ?");
+			return query + set + " WHERE id = ? AND vanID IS NULL";
+		default:
+			return query + set + " WHERE id = ?";
+		}
 	}
 
-	/** Values for updateQuery, in the same order: data values, then the van key (writeKey), then central's id. */
-	public Object[] updateParams(List<String> serverColumns, Object[] values, boolean writeKey, String vanSerialNo,
+	/** Values for updateQuery, in the same order: data values, then the van key written, then central's id. */
+	public Object[] updateParams(List<String> serverColumns, Object[] values, KeyWrite keyWrite, String vanSerialNo,
 			String vanID, Object centralId) {
 		List<Object> params = new ArrayList<>();
 		for (int i = 0; i < serverColumns.size(); i++) {
 			if (!isVanKeyColumn(serverColumns.get(i)))
 				params.add(values[i]);
 		}
-		if (writeKey) {
+		if (keyWrite == KeyWrite.BOTH || keyWrite == KeyWrite.VAN_SERIAL_NO)
 			params.add(vanSerialNo);
+		if (keyWrite == KeyWrite.BOTH || keyWrite == KeyWrite.VAN_ID)
 			params.add(vanID);
-		}
 		params.add(centralId);
 		return params.toArray();
 	}
 
 	void logSynced(String schemaName, String tableName, Outcome found, String vanSerialNo, String vanID) {
-		if (found.writeKey())
+		if (found.keyWrite() == KeyWrite.BOTH)
 			logger.info("{} {}.{} id={} {}: synced by business key, key written -> (vanID={}, vanSerialNo={})", AUDIT,
 					schemaName, tableName, found.centralId(), found.keyText(), vanID, vanSerialNo);
+		else if (found.keyWrite() == KeyWrite.VAN_ID)
+			logger.info("{} {}.{} id={} {}: synced by business key, vanID written -> {} (central vanSerialNo kept)",
+					AUDIT, schemaName, tableName, found.centralId(), found.keyText(), vanID);
+		else if (found.keyWrite() == KeyWrite.VAN_SERIAL_NO)
+			logger.info("{} {}.{} id={} {}: synced by business key, vanSerialNo written -> {} (central vanID kept)",
+					AUDIT, schemaName, tableName, found.centralId(), found.keyText(), vanSerialNo);
 		else
 			logger.info("{} {}.{} id={} {}: synced by business key, central key kept (van {} / no. {} not written)",
 					AUDIT, schemaName, tableName, found.centralId(), found.keyText(), vanID, vanSerialNo);
 	}
 
-	/** Central's row has no key yet and is this van's (or central-created, when allowed). */
-	static boolean canTakeKey(Map<String, Object> central, String vanID, boolean adoptCentralRows) {
-		if (central.get("vanSerialNo") != null)
-			return false;
-		Object centralVanID = central.get("vanID");
-		if (centralVanID == null)
-			return adoptCentralRows;
-		return sameId(centralVanID, vanID);
+	/**
+	 * Which of the van's key columns central's row takes: the one it is missing, both when it has neither (when
+	 * adoptCentralRows allows a van to take a central-created row), none when its key is full.
+	 */
+	static KeyWrite keyToWrite(Map<String, Object> central, boolean adoptCentralRows) {
+		boolean hasSerialNo = central.get(VAN_SERIAL_NO) != null;
+		boolean hasVanID = central.get(VAN_ID) != null;
+		if (hasSerialNo && hasVanID)
+			return KeyWrite.NONE;
+		if (hasSerialNo)
+			return KeyWrite.VAN_ID;
+		if (hasVanID)
+			return KeyWrite.VAN_SERIAL_NO;
+		return adoptCentralRows ? KeyWrite.BOTH : KeyWrite.NONE;
 	}
 
-	private boolean keyUsedByAnotherRow(String table, String vanSerialNo, String vanID, Object centralId) {
+	private boolean keyUsedByAnotherRow(String table, Object vanSerialNo, Object vanID, Object centralId) {
 		Integer taken = jdbc().queryForObject("SELECT COUNT(*) FROM " + table // NOSONAR
 				+ " WHERE vanSerialNo = ? AND vanID = ? AND id <> ?", Integer.class, vanSerialNo, vanID, centralId);
 		return taken != null && taken > 0;
@@ -232,14 +276,6 @@ public class VanKeyFallback {
 		if (schemaName == null || !VALID_SCHEMAS.contains(schemaName.toLowerCase()) || !handles(tableName))
 			throw new IllegalArgumentException("Invalid table for van key fallback: " + schemaName + "." + tableName);
 		return schemaName + "." + tableName.toLowerCase();
-	}
-
-	private static boolean sameId(Object a, String b) {
-		try {
-			return Long.parseLong(String.valueOf(a).trim()) == Long.parseLong(b.trim());
-		} catch (NumberFormatException e) {
-			return String.valueOf(a).trim().equals(b.trim());
-		}
 	}
 
 	private static boolean isEmpty(String value) {
