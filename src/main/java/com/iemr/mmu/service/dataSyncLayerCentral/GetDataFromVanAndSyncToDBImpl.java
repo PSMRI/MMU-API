@@ -679,8 +679,8 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
      */
     private SyncResult syncOntoRowFoundByBusinessKey(String schemaName, String tableName, List<String> serverColumns,
             Object[] values, VanKeyFallback.Outcome found, String vanSerialNo, String vanID, String syncedBy) {
-        String query = vanKeyFallback.updateQuery(schemaName, tableName, serverColumns, found.writeKey());
-        Object[] params = vanKeyFallback.updateParams(serverColumns, values, found.writeKey(), vanSerialNo, vanID,
+        String query = vanKeyFallback.updateQuery(schemaName, tableName, serverColumns, found.keyWrite());
+        Object[] params = vanKeyFallback.updateParams(serverColumns, values, found.keyWrite(), vanSerialNo, vanID,
                 found.centralId());
         try {
             int[] updated = dataSyncRepositoryCentral.syncDataToCentralDB(schemaName, tableName,
