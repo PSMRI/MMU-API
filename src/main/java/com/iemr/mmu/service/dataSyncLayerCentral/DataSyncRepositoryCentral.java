@@ -189,6 +189,54 @@ public class DataSyncRepositoryCentral {
         return ids.isEmpty() ? null : ids.get(0);
     }
 
+    /**
+     * A van row uploaded by central 3.8.x / 3.9.x: saved without VanSerialNo, so findCentralIdOfVanRow cannot find
+     * it. centralId set: the row was found and now carries the van's ID. Both null: no such row. reason set: rows
+     * were found but none was claimed.
+     */
+    public record EmptyLabelClaim(Long centralId, String reason) {
+        static final EmptyLabelClaim NONE = new EmptyLabelClaim(null, null);
+    }
+
+    /**
+     * Finds the one row of this van with this VisitCode and beneficiary whose VanSerialNo is empty, and writes the
+     * van's ID into it (and, for a prescription, the central ID of its visit). Several such rows: nothing is written,
+     * since it cannot be told which one is the van's.
+     */
+    public EmptyLabelClaim claimEmptyLabelRow(String schemaName, String tableName, String idColumn,
+            Object vanSerialNo, String vanID, Object visitCode, Object beneficiaryRegID, Object centralBenVisitID) {
+        if (!isValidSchemaName(schemaName) || !isValidDatabaseIdentifierCharacter(tableName)
+                || !isValidDatabaseIdentifierCharacter(idColumn)) {
+            throw new IllegalArgumentException("Invalid identifiers provided.");
+        }
+        if (vanSerialNo == null || vanID == null || visitCode == null || beneficiaryRegID == null)
+            return EmptyLabelClaim.NONE;
+        String table = schemaName + "." + tableName;
+        List<Long> ids = getJdbcTemplate().queryForList("SELECT " + idColumn + " FROM " + table
+                + " WHERE VanID = ? AND VisitCode = ? AND BeneficiaryRegID = ? AND VanSerialNo IS NULL"
+                + " AND (Deleted IS NULL OR Deleted = 0)", Long.class,
+                vanID, String.valueOf(visitCode), String.valueOf(beneficiaryRegID));
+        if (ids.isEmpty())
+            return EmptyLabelClaim.NONE;
+        if (ids.size() > 1)
+            return new EmptyLabelClaim(null, ids.size() + " " + tableName + " rows of VisitCode " + visitCode
+                    + " have no VanSerialNo on central; cannot tell which one is van ID " + vanSerialNo);
+
+        Long centralId = ids.get(0);
+        boolean setVisit = centralBenVisitID != null && "t_prescription".equalsIgnoreCase(tableName);
+        String update = "UPDATE " + table + " SET VanSerialNo = ?" + (setVisit ? ", BenVisitID = ?" : "")
+                + " WHERE " + idColumn + " = ? AND VanSerialNo IS NULL";
+        Object[] params = setVisit ? new Object[] { String.valueOf(vanSerialNo), centralBenVisitID, centralId }
+                : new Object[] { String.valueOf(vanSerialNo), centralId };
+        int updated = getJdbcTemplate().update(update, params);
+        if (updated != 1)
+            return new EmptyLabelClaim(null, tableName + " " + centralId + " changed during sync; sent again on next upload");
+        logger.info("[EMPTY-LABEL-CLAIM] {} {}={} (VisitCode {}, ben {}): VanSerialNo set to {} for van {}{}", table,
+                idColumn, centralId, visitCode, beneficiaryRegID, vanSerialNo, vanID,
+                setVisit ? ", BenVisitID set to " + centralBenVisitID : "");
+        return new EmptyLabelClaim(centralId, null);
+    }
+
     public int[] syncDataToCentralDB(String schema, String tableName, String serverColumns, String query,
             List<Object[]> syncDataList) {
         jdbcTemplate = getJdbcTemplate();

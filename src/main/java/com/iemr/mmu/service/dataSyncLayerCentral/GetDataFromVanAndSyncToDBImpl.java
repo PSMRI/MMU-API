@@ -63,6 +63,11 @@ public class GetDataFromVanAndSyncToDBImpl implements GetDataFromVanAndSyncToDB 
     @Value("${dataSync.translateVanLinks:false}")
     private boolean translateVanLinksEnabled;
 
+    // a row central 3.8.x / 3.9.x saved without VanSerialNo is found by VanID + VisitCode + beneficiary and given the
+    // van's ID (see DataSyncRepositoryCentral.claimEmptyLabelRow); works only together with translateVanLinks
+    @Value("${dataSync.claimEmptyVanLabels:true}")
+    private boolean claimEmptyLabelsEnabled = true;
+
     @Autowired
     private VanKeyFallback vanKeyFallback;
 
@@ -72,6 +77,10 @@ public class GetDataFromVanAndSyncToDBImpl implements GetDataFromVanAndSyncToDB 
         VAN_LINKS.put("BenVisitID", new String[] { "t_benvisitdetail", "BenVisitID" });
         VAN_LINKS.put("PrescriptionID", new String[] { "t_prescription", "PrescriptionID" });
     }
+
+    // tables whose old uploads may lack VanSerialNo, with their ID column (claimEmptyLabelRow)
+    private static final Map<String, String> EMPTY_LABEL_TABLES = Map.of("t_benvisitdetail", "BenVisitID",
+            "t_prescription", "PrescriptionID");
 
     private static final Map<Integer, List<String>> TABLE_GROUPS = new HashMap<>();
     static {
@@ -486,6 +495,30 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
             continue;
         }
 
+        // not on central under the van key: an old upload of this visit / prescription may be there without it
+        if (recordCheck == 0 && translateVanLinksEnabled && claimEmptyLabelsEnabled
+                && EMPTY_LABEL_TABLES.containsKey(syncTableName.toLowerCase())) {
+            try {
+                DataSyncRepositoryCentral.EmptyLabelClaim claim = dataSyncRepositoryCentral.claimEmptyLabelRow(
+                        schemaName, syncTableName, EMPTY_LABEL_TABLES.get(syncTableName.toLowerCase()), vanSerialNo,
+                        vanID, cleanRecord.get("VisitCode"), cleanRecord.get("BeneficiaryRegID"),
+                        cleanRecord.get("BenVisitID"));
+                if (claim != null && claim.centralId() != null)
+                    recordCheck = 1; // now carries the van key: the normal update below syncs onto it
+                else if (claim != null && claim.reason() != null)
+                    logger.warn("{} van ID {} (van {}) inserted as a new row: {}", syncTableName, vanSerialNo, vanID,
+                            claim.reason());
+            } catch (Exception e) {
+                logger.error("Empty-label lookup failed for {} VanSerialNo={} VanID={}: {}", syncTableName,
+                        vanSerialNo, vanID, e.getMessage(), e);
+                syncResults.add(new SyncResult(schemaName, syncTableName, vanSerialNo,
+                        syncUploadDataDigester.getSyncedBy(), false,
+                        "Empty-label lookup failed: " + extractMainErrorReason(e)));
+                overallSuccess = false;
+                continue;
+            }
+        }
+
         // not on central under the van key: diagnostic rows may still be there under external_order_id
         VanKeyFallback.Outcome byBusinessKey = null;
         if (recordCheck == 0 && vanKeyFallback != null && vanKeyFallback.handles(syncTableName)) {
@@ -726,6 +759,7 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
      */
     String translateVanLinks(String schemaName, String tableName, Map<String, Object> record,
             List<String> serverColumns, String vanID) {
+        Long centralVisitID = null; // the central visit this record was linked to, once BenVisitID is done
         for (Map.Entry<String, String[]> link : VAN_LINKS.entrySet()) {
             String column = link.getKey();
             String parentTable = link.getValue()[0];
@@ -735,9 +769,20 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
                 continue;
             Long centralID = dataSyncRepositoryCentral.findCentralIdOfVanRow(schemaName, parentTable,
                     link.getValue()[1], vanValue, vanID);
+            if (centralID == null && claimEmptyLabelsEnabled) {
+                // the parent may be on central without its VanSerialNo (uploaded by central 3.8.x / 3.9.x)
+                DataSyncRepositoryCentral.EmptyLabelClaim claim = dataSyncRepositoryCentral.claimEmptyLabelRow(
+                        schemaName, parentTable, link.getValue()[1], vanValue, vanID, record.get("VisitCode"),
+                        record.get("BeneficiaryRegID"), centralVisitID);
+                if (claim != null && claim.reason() != null)
+                    return "Linked " + parentTable + " (van ID " + vanValue + "): " + claim.reason();
+                centralID = claim == null ? null : claim.centralId();
+            }
             if (centralID == null)
                 return "Linked " + parentTable + " (van ID " + vanValue + ") not on central yet; sent again on next upload";
             record.put(column, centralID);
+            if ("BenVisitID".equals(column))
+                centralVisitID = centralID;
         }
         return null;
     }
