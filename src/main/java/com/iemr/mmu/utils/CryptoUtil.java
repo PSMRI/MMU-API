@@ -22,6 +22,33 @@ public class CryptoUtil {
 	private static final String ALGORITHM = "AES";
 	private static final String SECRET_KEY = "dev-envro-secret";
 
+	/**
+	 * Inverse of {@link #decrypt(String)}: applies the same extra length-suffix padding FLW-API
+	 * adds before AES/ECB/PKCS5Padding, so files written here are read back by the existing
+	 * diagnostic-document push exactly like FLW-written ones.
+	 */
+	public String encrypt(String plainValue) {
+		try {
+			SecretKey secretKey = new SecretKeySpec(SECRET_KEY.getBytes(StandardCharsets.UTF_8), ALGORITHM);
+			Cipher cipher = Cipher.getInstance("AES/ECB/PKCS5Padding");
+			cipher.init(Cipher.ENCRYPT_MODE, secretKey);
+			byte[] encryptedBytes = cipher.doFinal(addPadding(plainValue).getBytes(StandardCharsets.UTF_8));
+			return Base64.getEncoder().encodeToString(encryptedBytes);
+		} catch (Exception e) {
+			logger.error("Exception while encrypting diagnostic document", e);
+			return null;
+		}
+	}
+
+	private String addPadding(String value) {
+		int paddingLength = 16 - (value.length() % 16);
+		StringBuilder padded = new StringBuilder(value.length() + paddingLength).append(value);
+		for (int i = 0; i < paddingLength; i++) {
+			padded.append((char) paddingLength);
+		}
+		return padded.toString();
+	}
+
 	public String decrypt(String encryptedValue) {
 		try {
 			SecretKey secretKey = new SecretKeySpec(SECRET_KEY.getBytes(StandardCharsets.UTF_8), ALGORITHM);

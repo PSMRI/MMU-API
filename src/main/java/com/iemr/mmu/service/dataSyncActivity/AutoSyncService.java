@@ -39,6 +39,7 @@ import org.springframework.stereotype.Service;
 
 import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.benid.CentralAuthService;
+import com.iemr.mmu.service.dataSyncLayerCentral.DiagnosticDocumentPushServiceImpl;
 
 import jakarta.annotation.PreDestroy;
 
@@ -46,7 +47,8 @@ import jakarta.annotation.PreDestroy;
  * StopTB laptops: runs Data Sync by itself, so central stays current and laptops get master changes without
  * anyone pressing Upload or Download Masters.
  *
- * - Upload (van to central) every sync.autoUpload.intervalMs (default 30 min).
+ * - Upload (van to central) every sync.autoUpload.intervalMs (default 30 min). Each upload also pushes the
+ *   documents saved on the van's disk (X-rays and other clinical documents) to S3 via central.
  * - Master download (central to van) every sync.autoMasterDownload.intervalMs (default 6 h).
  *
  * Uses the central connection of the automatic BenID download (CentralAuthService): no password is stored, and
@@ -83,6 +85,9 @@ public class AutoSyncService {
 	@Autowired
 	private BenIdAutoTopUpService benIdAutoTopUpService;
 
+	@Autowired
+	private DiagnosticDocumentPushServiceImpl diagnosticDocumentPushService;
+
 	@Value("${sync.autoUpload.enabled:false}")
 	private boolean uploadEnabled;
 
@@ -108,6 +113,8 @@ public class AutoSyncService {
 	private volatile String lastMasterDownloadResult;
 	private volatile long lastInventoryDownloadAt;
 	private volatile String lastInventoryDownloadResult;
+	private volatile long lastDocumentUploadAt;
+	private volatile String lastDocumentUploadResult;
 	private volatile String lastError;
 
 	// own thread: a long upload must not hold the shared scheduler thread
@@ -156,6 +163,7 @@ public class AutoSyncService {
 			logger.info("Automatic upload for vanID {} finished: {}", vanID, result);
 			// internet is up: top up the BenID pool if it is low (same as the manual upload)
 			benIdAutoTopUpService.triggerNow();
+			documentUpload(key);
 			if (inventoryDownloadEnabled)
 				inventoryDownload(vanID, key);
 		} catch (UploadInProgressException e) {
@@ -166,6 +174,20 @@ public class AutoSyncService {
 			logger.warn("Automatic upload failed: {}", e.getMessage());
 		} finally {
 			SYNC_LOCK.unlock();
+		}
+	}
+
+	// Same as POST /dataSyncActivity/diagnostic-documents-to-server: sends the documents still on this van's
+	// disk (docsProcessed N, or F to retry) to central, which stores them in S3. Its own failure does not undo
+	// the upload.
+	private void documentUpload(String key) {
+		try {
+			lastDocumentUploadResult = diagnosticDocumentPushService.pushPendingDocuments(key);
+			lastDocumentUploadAt = System.currentTimeMillis();
+			logger.info("Automatic document upload finished: {}", lastDocumentUploadResult);
+		} catch (Exception e) {
+			lastError = "Document upload: " + e.getMessage();
+			logger.warn("Automatic document upload failed: {}", e.getMessage());
 		}
 	}
 
@@ -233,6 +255,9 @@ public class AutoSyncService {
 		s.put("lastInventoryDownloadAt", lastInventoryDownloadAt);
 		s.put("lastInventoryDownloadResult",
 				lastInventoryDownloadResult == null ? JSONObject.NULL : lastInventoryDownloadResult);
+		s.put("lastDocumentUploadAt", lastDocumentUploadAt);
+		s.put("lastDocumentUploadResult",
+				lastDocumentUploadResult == null ? JSONObject.NULL : lastDocumentUploadResult);
 		s.put("lastError", lastError == null ? JSONObject.NULL : lastError);
 		List<Map<String, Object>> failures = dataSyncRepository.getSyncFailures();
 		long failedRows = failures.stream().mapToLong(f -> ((Number) f.get("failedRows")).longValue()).sum();
