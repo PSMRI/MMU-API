@@ -75,6 +75,9 @@ public final class DicomUtil {
 	private static final int MAX_NESTING = 32;
 	/** 40 MP covers any CR/DR export (a 43x43 cm detector is ~9 MP) with room to spare. */
 	static final long MAX_IMAGE_PIXELS = 40_000_000L;
+	/** Largest Secondary Capture toSecondaryCapture can write: 8-bit RGB (3 bytes/pixel, the widest
+	 * case) at MAX_IMAGE_PIXELS, plus room for the file meta and dataset headers. */
+	static final long MAX_SECONDARY_CAPTURE_BYTES = MAX_IMAGE_PIXELS * 3 + 1024L * 1024;
 
 	private static final DateTimeFormatter DA = DateTimeFormatter.ofPattern("yyyyMMdd");
 	private static final DateTimeFormatter TM = DateTimeFormatter.ofPattern("HHmmss");

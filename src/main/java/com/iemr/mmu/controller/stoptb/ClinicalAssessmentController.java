@@ -24,6 +24,7 @@ package com.iemr.mmu.controller.stoptb;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -41,8 +42,11 @@ import io.swagger.v3.oas.annotations.Operation;
  */
 @RestController
 @RequestMapping(value = "/stopTb/clinicalAssessment", headers = "Authorization", consumes = "application/json", produces = "application/json")
-// Same as NikshayExportController: no @PreAuthorize role gate, any authenticated
-// user can read the list (SecurityConfig's anyRequest().authenticated() applies).
+// The list carries beneficiary PII (name, phone, DOB), so it is limited to the clinical roles that
+// work it - the same roles as /clinicalDocument, whose X-ray upload this list feeds. MMU has no
+// user-to-village assignment to check villageID against (camp staff move between villages).
+@PreAuthorize("hasRole('NURSE') || hasRole('DOCTOR') || hasRole('LAB_TECHNICIAN') || hasRole('LABTECHNICIAN') "
+		+ "|| hasRole('RADIOLOGIST') || hasRole('RADIOGRAPHER')")
 public class ClinicalAssessmentController {
 	private static final Logger logger = LoggerFactory.getLogger(ClinicalAssessmentController.class);
 
@@ -65,6 +69,7 @@ public class ClinicalAssessmentController {
 			logger.error("Error fetching Clinical Assessment & Diagnosis line list", e);
 			response.setError(OutputResponse.GENERIC_FAILURE, "Error while fetching the clinical assessment list");
 		}
-		return response.toString();
+		// toStringWithSerialization keeps explicit nulls (e.g. "cxrResult": null), so every row has the same keys
+		return response.toStringWithSerialization();
 	}
 }

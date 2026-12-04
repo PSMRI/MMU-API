@@ -362,6 +362,24 @@ class ClinicalDocumentServiceTest {
 	}
 
 	@Test
+	void largeCompressibleImageThatPassesUploadCanAlsoBeDownloaded() throws IOException {
+		// 3000x3000 RGB PNG: tiny on upload (well under the 5 MB limit), ~27 MB once stored as DICOM pixels
+		BufferedImage image = new BufferedImage(3000, 3000, BufferedImage.TYPE_INT_RGB);
+		image.setRGB(10, 10, 0xFF0000); // not grayscale, so it is stored as 3-byte RGB
+		java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+		javax.imageio.ImageIO.write(image, "png", png);
+		service.uploadDocuments(request(),
+				List.of(new MockMultipartFile("files", "chest.png", "image/png", png.toByteArray())));
+		ArgumentCaptor<NewDocument> row = ArgumentCaptor.forClass(NewDocument.class);
+		verify(repository).insertDocument(row.capture());
+		stubFindDocument(100L, row.getValue().storedPath, "application/dicom", "chest.png");
+
+		ClinicalDocumentService.DocumentContent content = service.getDocumentContent(100L);
+
+		assertTrue(content.bytes.length > 27_000_000, "converted DICOM keeps every pixel");
+	}
+
+	@Test
 	void contentRejectsPathsOutsideStorageRootAndMissingFiles() {
 		stubFindDocument(1L, "../../etc/passwd", "text/plain", "x");
 		assertThrows(IOException.class, () -> service.getDocumentContent(1L));

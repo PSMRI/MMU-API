@@ -96,11 +96,12 @@ public class ClinicalAssessmentService {
 
 		Long pageNo = optionalLong(obj, "pageNo");
 		Long pageSize = optionalLong(obj, "pageSize");
-		int page = pageNo == null ? 1 : (int) Math.min(pageNo, Integer.MAX_VALUE / MAX_PAGE_SIZE);
-		int size = pageSize == null ? DEFAULT_PAGE_SIZE : (int) Math.min(pageSize, MAX_PAGE_SIZE);
-		if (page < 1 || size < 1) {
+		// checked on the long, before the int cast: (int) -4294967295L would otherwise become 1
+		if ((pageNo != null && pageNo < 1) || (pageSize != null && pageSize < 1)) {
 			throw new IllegalArgumentException("pageNo and pageSize must be positive numbers");
 		}
+		int page = pageNo == null ? 1 : (int) Math.min(pageNo, Integer.MAX_VALUE / MAX_PAGE_SIZE);
+		int size = pageSize == null ? DEFAULT_PAGE_SIZE : (int) Math.min(pageSize, MAX_PAGE_SIZE);
 
 		return new SearchCriteria(villageID.intValue(), beneficiaryID, beneficiaryRegID, name, page, size);
 	}

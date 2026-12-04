@@ -224,6 +224,15 @@ public class ChunkedUploadService {
 
 	public Map<String, Object> uploadChunk(String sessionId, int fileIndex, int chunkIndex, byte[] data)
 			throws IOException {
+		// Same lock as complete/cancel/expiry, held from reading the session to writing the chunk: a cancel
+		// can no longer delete the session between those steps and leave an orphan chunk behind.
+		synchronized (lock(sessionId)) {
+			return uploadChunkLocked(sessionId, fileIndex, chunkIndex, data);
+		}
+	}
+
+	private Map<String, Object> uploadChunkLocked(String sessionId, int fileIndex, int chunkIndex, byte[] data)
+			throws IOException {
 		Session session = readSession(sessionId);
 		SessionFile file = file(session, fileIndex);
 		if (file.result != null) {
@@ -296,6 +305,18 @@ public class ChunkedUploadService {
 						+ " chunk(s): " + preview(missing));
 			}
 
+			// A previous complete may have saved the file and inserted its row, then failed writing session.json.
+			// The stored file name is derived from (session, file), so that row is found and returned instead of
+			// saving the file a second time.
+			String storedFileId = storedFileId(sessionId, fileIndex);
+			Map<String, Object> saved = documentService.findSavedDocument(session.request.beneficiaryID, storedFileId);
+			if (saved != null) {
+				file.result = saved;
+				writeSession(session);
+				deleteRecursively(fileDir(sessionId, fileIndex));
+				return withIndex(file, saved);
+			}
+
 			Map<String, Object> result;
 			boolean finalResult = true;
 			try {
@@ -308,7 +329,7 @@ public class ChunkedUploadService {
 					throw new IllegalArgumentException("Checksum does not match; the file was corrupted in transit");
 				}
 				UploadContext ctx = context(session);
-				result = documentService.saveOne(file.fileName, content, ctx, fileIndex + 1);
+				result = documentService.saveOne(file.fileName, content, ctx, fileIndex + 1, storedFileId);
 			} catch (IllegalArgumentException e) {
 				result = ClinicalDocumentService.failure(file.fileName,
 						documentService.describeFailure(e, file.fileName, session.request.beneficiaryID));
@@ -492,6 +513,12 @@ public class ChunkedUploadService {
 
 	private static String preview(List<Integer> indexes) {
 		return indexes.size() <= 20 ? indexes.toString() : indexes.subList(0, 20) + " ...";
+	}
+
+	/** Stable per (session, file), so a retried complete can find the row an earlier attempt inserted. */
+	static String storedFileId(String sessionId, int fileIndex) {
+		return UUID.nameUUIDFromBytes(("clinical-upload/" + sessionId + "/" + fileIndex).getBytes(StandardCharsets.UTF_8))
+				.toString();
 	}
 
 	private Object lock(String sessionId) {

@@ -182,6 +182,16 @@ public class ClinicalDocumentRepository {
 		return getJdbcTemplate().queryForList(sql, beneficiaryID);
 	}
 
+	/** Used by a retried chunked-upload complete to find the row an earlier attempt already inserted. */
+	public Map<String, Object> findDocumentByStoredFileName(Long beneficiaryID, String storedFileName) {
+		List<Map<String, Object>> rows = getJdbcTemplate().queryForList(
+				"SELECT id, external_order_id, order_type, document_type, asset_type, content_type, sha256_hash, "
+						+ "original_file_name FROM db_iemr.tb_diagnostic_document "
+						+ "WHERE beneficiary_id = ? AND stored_file_name = ? AND deleted = 0 ORDER BY id LIMIT 1",
+				beneficiaryID, storedFileName);
+		return rows.isEmpty() ? null : rows.get(0);
+	}
+
 	public Map<String, Object> findDocument(Long id) {
 		List<Map<String, Object>> rows = getJdbcTemplate().queryForList(
 				"SELECT id, beneficiary_id, stored_file_name, stored_path, content_type, original_file_name "

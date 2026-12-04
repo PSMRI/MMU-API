@@ -18,6 +18,7 @@ import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestTemplate;
 
 import com.google.gson.Gson;
@@ -62,6 +63,15 @@ public class DiagnosticDocumentPushServiceImpl {
 
 	@Value("${diagnosticDocument.push.batchSize:3}")
 	private int batchSize;
+
+	// Finite waits (same defaults as the van-to-server upload): this push runs on the single automatic-sync
+	// worker while it holds the sync lock, so a central server that accepts the request but never answers
+	// must not block inventory download and every later sync.
+	@Value("${diagnosticDocument.push.connectTimeoutMs:60000}")
+	private int connectTimeoutMs;
+
+	@Value("${diagnosticDocument.push.readTimeoutMs:600000}")
+	private int readTimeoutMs;
 
 	@Autowired
 	private DiagnosticDocumentRepository diagnosticDocumentRepository;
@@ -137,7 +147,10 @@ public class DiagnosticDocumentPushServiceImpl {
 			List<Map<String, Object>> acks;
 			try {
 				HttpEntity<Object> request = RestTemplateUtil.createRequestEntity(requestOBJ, Authorization, "datasync");
-				RestTemplate restTemplate = new RestTemplate();
+				SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+				factory.setConnectTimeout(connectTimeoutMs);
+				factory.setReadTimeout(readTimeoutMs);
+				RestTemplate restTemplate = new RestTemplate(factory);
 				ResponseEntity<String> response = restTemplate.exchange(diagnosticDocumentUploadUrl, HttpMethod.POST,
 						request, String.class);
 

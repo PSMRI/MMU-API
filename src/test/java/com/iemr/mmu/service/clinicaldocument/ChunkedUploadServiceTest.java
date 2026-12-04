@@ -310,4 +310,52 @@ class ChunkedUploadServiceTest {
 		assertFalse(Files.exists(staleDir));
 		assertNotNull(chunked.status(fresh));
 	}
+
+	@Test
+	void retriedCompleteReturnsTheRowAnEarlierAttemptInsertedWithoutSavingAgain() throws Exception {
+		byte[] file = pdf(3000);
+		String sessionId = (String) chunked.start(start(file)).get("sessionId");
+		chunked.uploadChunk(sessionId, 0, 0, file);
+
+		// an earlier complete inserted the row, then failed writing session.json, so the session still
+		// shows the file as not completed
+		String storedFileName = ChunkedUploadService.storedFileId(sessionId, 0) + ClinicalDocumentService.STORED_FILE_SUFFIX;
+		Map<String, Object> row = new HashMap<>();
+		row.put("id", 777L);
+		row.put("original_file_name", "image-0.pdf");
+		row.put("content_type", "application/pdf");
+		row.put("document_type", "XRAY");
+		row.put("order_type", "XRAY_CHEST");
+		row.put("asset_type", "REPORT");
+		row.put("external_order_id", BEN_ID + "-679366-XRAY_CHEST");
+		row.put("sha256_hash", "abc");
+		when(repository.findDocumentByStoredFileName(BEN_ID_NUM, storedFileName)).thenReturn(row);
+
+		Map<String, Object> result = chunked.complete(sessionId, 0);
+		assertEquals("SUCCESS", result.get("status"));
+		assertEquals(777L, result.get("documentId"));
+		verify(repository, never()).insertDocument(any());
+		assertEquals(1, chunked.status(sessionId).get("succeeded"));
+	}
+
+	@Test
+	void completeStoresTheFileUnderItsSessionDerivedName() throws Exception {
+		byte[] file = pdf(3000);
+		String sessionId = (String) chunked.start(start(file)).get("sessionId");
+		chunked.uploadChunk(sessionId, 0, 0, file);
+		chunked.complete(sessionId, 0);
+		ArgumentCaptor<NewDocument> row = ArgumentCaptor.forClass(NewDocument.class);
+		verify(repository).insertDocument(row.capture());
+		assertEquals(ChunkedUploadService.storedFileId(sessionId, 0) + ClinicalDocumentService.STORED_FILE_SUFFIX,
+				ReflectionTestUtils.getField(row.getValue(), "storedFileName"));
+	}
+
+	@Test
+	void chunkAfterCancelIsRejectedAndLeavesNothingBehind() throws Exception {
+		byte[] file = pdf(3000);
+		String sessionId = (String) chunked.start(start(file)).get("sessionId");
+		chunked.cancel(sessionId);
+		assertThrows(IllegalArgumentException.class, () -> chunked.uploadChunk(sessionId, 0, 0, file));
+		assertFalse(Files.exists(storageRoot.resolve("clinical-uploads").resolve(sessionId)));
+	}
 }

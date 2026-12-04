@@ -199,7 +199,6 @@ public class ClinicalAssessmentRepository {
 			+ "      WHERE x.villageID = ? AND COALESCE(x.deleted, 0) = 0 AND x.beneficiary_reg_id IS NOT NULL "
 			+ "        AND (? IS NULL OR x.beneficiary_id = ?) "
 			+ "        AND (? IS NULL OR x.beneficiary_reg_id = ?) "
-			+ "        AND (? IS NULL OR x.ben_name LIKE ?) "
 			+ "      GROUP BY x.beneficiary_reg_id) lf ON lf.ben_flow_id = f.ben_flow_id "
 			// only beneficiaries with an order (external_order_id set); the latest one is returned
 			+ "JOIN (SELECT o2.beneficiary_id, MAX(o2.id) AS id FROM tb_diagnostic_order o2 "
@@ -220,6 +219,9 @@ public class ClinicalAssessmentRepository {
 			+ "      WHERE COALESCE(g2.deleted, 0) = 0 GROUP BY g2.beneficiary_reg_id) lge "
 			+ "      ON lge.beneficiary_reg_id = f.beneficiary_reg_id "
 			+ "LEFT JOIN tb_stoptb_general_examination ge ON ge.id = lge.id "
+			// name is matched on the latest visit only: filtering inside lf would let MAX() pick an older
+			// visit whose name matched, returning stale demographics
+			+ "WHERE (? IS NULL OR f.ben_name LIKE ?) "
 			+ ") t WHERE t.cat1 = 1 OR t.cat2 = 1 OR t.cat3 = 1";
 
 	private static final String COUNT_SQL = "SELECT COUNT(*) FROM (" + LISTED_BENEFICIARIES + ") c";

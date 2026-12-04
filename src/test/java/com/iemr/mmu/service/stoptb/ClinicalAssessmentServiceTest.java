@@ -74,6 +74,16 @@ class ClinicalAssessmentServiceTest {
 	}
 
 	@Test
+	void parse_rejectsNegativePagingThatWouldWrapToPositiveInt() {
+		// (int) -4294967295L == 1: must be rejected on the long, not accepted as page 1 / size 1
+		assertThrows(IllegalArgumentException.class,
+				() -> service.parseCriteria("{\"villageID\": 1, \"pageNo\": -4294967295}"));
+		assertThrows(IllegalArgumentException.class,
+				() -> service.parseCriteria("{\"villageID\": 1, \"pageSize\": -4294967295}"));
+		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria("{\"villageID\": 1, \"pageNo\": 0}"));
+	}
+
+	@Test
 	void parse_rejectsInvalidInput() {
 		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria(null));
 		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria("not json"));

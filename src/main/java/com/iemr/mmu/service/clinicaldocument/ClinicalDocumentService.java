@@ -278,6 +278,50 @@ public class ClinicalDocumentService {
 		}
 	}
 
+	/***
+	 * @purpose Largest content stored on disk (before gzip), shared by upload and download. A JPEG/PNG is
+	 *          stored as uncompressed DICOM, so a small, highly compressible image can grow to
+	 *          {@link DicomUtil#MAX_SECONDARY_CAPTURE_BYTES}; DICOM and PDF are stored as uploaded, up to
+	 *          maxFileSizeBytes.
+	 */
+	long maxStoredContentBytes() {
+		return Math.max(Math.max(maxFileSizeBytes, 1), DicomUtil.MAX_SECONDARY_CAPTURE_BYTES);
+	}
+
+	private void checkStoredSize(long sizeBytes) {
+		if (sizeBytes > maxStoredContentBytes()) {
+			throw new IllegalArgumentException("Converted document is too large to store");
+		}
+	}
+
+	/***
+	 * @return the SUCCESS result of the document already saved under storedFileId for this beneficiary
+	 *         (see {@link #saveOne(String, byte[], UploadContext, int, String)}), or null if none
+	 */
+	Map<String, Object> findSavedDocument(Long beneficiaryID, String storedFileId) {
+		Map<String, Object> row = repository.findDocumentByStoredFileName(beneficiaryID,
+				storedFileId + STORED_FILE_SUFFIX);
+		if (row == null || !(row.get("id") instanceof Number)) {
+			return null;
+		}
+		String originalName = (String) row.get("original_file_name");
+		String contentType = (String) row.get("content_type");
+		String lowerName = originalName == null ? "" : originalName.toLowerCase(Locale.ROOT);
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("status", "SUCCESS");
+		result.put("documentId", ((Number) row.get("id")).longValue());
+		result.put("originalFileName", originalName);
+		result.put("contentType", contentType);
+		result.put("documentType", row.get("document_type"));
+		result.put("orderType", row.get("order_type"));
+		result.put("assetType", row.get("asset_type"));
+		result.put("externalOrderId", row.get("external_order_id"));
+		result.put("convertedToDicom", DicomUtil.DICOM_CONTENT_TYPE.equals(contentType)
+				&& (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".png")));
+		result.put("sha256Hash", row.get("sha256_hash"));
+		return result;
+	}
+
 	/** Drops any client-side directory part of an uploaded file name. */
 	static String cleanFileName(String name) {
 		if (name == null || name.isBlank()) {
@@ -291,6 +335,16 @@ public class ClinicalDocumentService {
 	/** Validates (by content), converts if needed, encrypts to disk and inserts the row for one file. */
 	Map<String, Object> saveOne(String originalName, byte[] original, UploadContext ctx, int instanceNumber)
 			throws IOException {
+		return saveOne(originalName, original, ctx, instanceNumber, UUID.randomUUID().toString());
+	}
+
+	/***
+	 * @param storedFileId base of the stored file name ("&lt;storedFileId&gt;.gz.enc"); the chunked upload
+	 *                     passes one derived from its session and file, so a retry can find this row with
+	 *                     {@link #findSavedDocument}
+	 */
+	Map<String, Object> saveOne(String originalName, byte[] original, UploadContext ctx, int instanceNumber,
+			String storedFileId) throws IOException {
 		if (original.length == 0) {
 			throw new IllegalArgumentException("File is empty");
 		}
@@ -334,8 +388,9 @@ public class ClinicalDocumentService {
 			throw new IllegalArgumentException("Unsupported file type; allowed: DICOM (.dcm), JPEG, PNG, PDF");
 		}
 
+		checkStoredSize(stored.length);
 		String sha256 = sha256Hex(stored);
-		String storedFileName = UUID.randomUUID() + STORED_FILE_SUFFIX;
+		String storedFileName = storedFileId + STORED_FILE_SUFFIX;
 		String storedPath = STORAGE_SUBDIRECTORY + "/" + request.vanID + "/" + LocalDate.now().format(DAY_FOLDER) + "/"
 				+ storedFileName;
 		Path target = writeEncrypted(storedPath, stored);
@@ -659,8 +714,9 @@ public class ClinicalDocumentService {
 	}
 
 	private byte[] gunzip(byte[] compressed) throws IOException {
-		// Stored files were capped at maxFileSizeBytes on upload; anything bigger is not ours.
-		long limit = Math.max(maxFileSizeBytes, 1) * 4;
+		// Same cap as upload (checkStoredSize), which includes JPEG/PNG -> DICOM expansion; anything bigger
+		// is not ours.
+		long limit = maxStoredContentBytes();
 		try (GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
 			byte[] decompressed = in.readNBytes((int) Math.min(Integer.MAX_VALUE - 8, limit + 1));
 			if (decompressed.length > limit) {
