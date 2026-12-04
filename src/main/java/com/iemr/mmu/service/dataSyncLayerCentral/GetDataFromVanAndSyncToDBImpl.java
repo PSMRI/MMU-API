@@ -76,6 +76,8 @@ public class GetDataFromVanAndSyncToDBImpl implements GetDataFromVanAndSyncToDB 
     static {
         VAN_LINKS.put("BenVisitID", new String[] { "t_benvisitdetail", "BenVisitID" });
         VAN_LINKS.put("PrescriptionID", new String[] { "t_prescription", "PrescriptionID" });
+        // Stop TB tables (tb_stoptb_general_examination, tb_stoptb_general_opd) name the visit link benVisitID
+        VAN_LINKS.put("benVisitID", new String[] { "t_benvisitdetail", "BenVisitID" });
     }
 
     // tables whose old uploads may lack VanSerialNo, with their ID column (claimEmptyLabelRow)
@@ -872,7 +874,7 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
             String column = link.getKey();
             String parentTable = link.getValue()[0];
             Object vanValue = record.get(column);
-            if (vanValue == null || vanID == null || tableName.equalsIgnoreCase(parentTable)
+            if (vanValue == null || isZero(vanValue) || vanID == null || tableName.equalsIgnoreCase(parentTable)
                     || !hasColumn(serverColumns, column))
                 continue;
             Long centralID = dataSyncRepositoryCentral.findCentralIdOfVanRow(schemaName, parentTable,
@@ -880,8 +882,8 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
             if (centralID == null && claimEmptyLabelsEnabled) {
                 // the parent may be on central without its VanSerialNo (uploaded by central 3.8.x / 3.9.x)
                 DataSyncRepositoryCentral.EmptyLabelClaim claim = dataSyncRepositoryCentral.claimEmptyLabelRow(
-                        schemaName, parentTable, link.getValue()[1], vanValue, vanID, record.get("VisitCode"),
-                        record.get("BeneficiaryRegID"), centralVisitID);
+                        schemaName, parentTable, link.getValue()[1], vanValue, vanID, firstOf(record, "VisitCode", "visitCode"),
+                        firstOf(record, "BeneficiaryRegID", "beneficiary_reg_id"), centralVisitID);
                 if (claim != null && claim.reason() != null)
                     return "Linked " + parentTable + " (van ID " + vanValue + "): " + claim.reason();
                 centralID = claim == null ? null : claim.centralId();
@@ -893,6 +895,18 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
                 centralVisitID = centralID;
         }
         return null;
+    }
+
+    /** 0 in a link column means "no linked row" (e.g. a Stop TB exam saved without a visit): nothing to translate. */
+    private static boolean isZero(Object value) {
+        String text = String.valueOf(value).trim();
+        return text.equals("0") || text.equals("0.0");
+    }
+
+    /** Standard tables use VisitCode / BeneficiaryRegID, Stop TB tables visitCode / beneficiary_reg_id. */
+    private static Object firstOf(Map<String, Object> record, String name, String stopTbName) {
+        Object value = record.get(name);
+        return value != null ? value : record.get(stopTbName);
     }
 
     private static boolean hasColumn(List<String> columns, String name) {

@@ -141,4 +141,50 @@ class GetDataFromVanAndSyncToDBVanLinksTest {
 		verify(repo, never()).claimEmptyLabelRow(anyString(), anyString(), anyString(), any(), anyString(), any(),
 				any(), any());
 	}
+
+	@Test
+	void stopTbExamLinksItsVisitByBenVisitIdSmallB() {
+		// Akkalkuva Van2: laptop visit 2293 is central visit 74138 (central 2293 is another van's patient)
+		when(repo.findCentralIdOfVanRow("db_iemr", "t_benvisitdetail", "BenVisitID", 2293, "531")).thenReturn(74138L);
+		Map<String, Object> exam = row("id", 41, "benVisitID", 2293, "visitCode", 10053100002293L, "vanID", 531);
+
+		assertNull(service.translateVanLinks("db_iemr", "tb_stoptb_general_examination", exam,
+				List.of("benVisitID", "visitCode", "vanSerialNo", "vanID"), "531"));
+
+		assertEquals(74138L, exam.get("benVisitID"));
+	}
+
+	@Test
+	void stopTbOpdWithoutVisitIsNotRejected() {
+		Map<String, Object> opd = row("id", 7, "benVisitID", 0, "visitCode", 10053100002293L);
+
+		assertNull(service.translateVanLinks("db_iemr", "tb_stoptb_general_opd", opd,
+				List.of("benVisitID", "visitCode", "vanSerialNo"), "531"));
+
+		assertEquals(0, opd.get("benVisitID"));
+		verify(repo, never()).findCentralIdOfVanRow(anyString(), anyString(), anyString(), any(), anyString());
+	}
+
+	@Test
+	void stopTbVisitNotOnCentralYetIsSentAgain() {
+		when(repo.findCentralIdOfVanRow(anyString(), anyString(), anyString(), any(), anyString())).thenReturn(null);
+		Map<String, Object> exam = row("benVisitID", 5001);
+
+		assertNotNull(service.translateVanLinks("db_iemr", "tb_stoptb_general_examination", exam,
+				List.of("benVisitID"), "531"));
+		assertEquals(5001, exam.get("benVisitID"));
+	}
+	@Test
+	void stopTbExamOfAnOldVisitWithoutVanSerialNoLinksToIt() {
+		// visit uploaded by central 3.9.2 without VanSerialNo: found by van + visitCode + patient
+		when(repo.findCentralIdOfVanRow(anyString(), anyString(), anyString(), any(), anyString())).thenReturn(null);
+		when(repo.claimEmptyLabelRow("db_iemr", "t_benvisitdetail", "BenVisitID", 2935, "525", 10052500002935L,
+				920797L, null)).thenReturn(new DataSyncRepositoryCentral.EmptyLabelClaim(4100L, null));
+		Map<String, Object> exam = row("benVisitID", 2935, "visitCode", 10052500002935L, "beneficiary_reg_id", 920797L);
+
+		assertNull(service.translateVanLinks("db_iemr", "tb_stoptb_general_examination", exam,
+				List.of("benVisitID", "visitCode", "beneficiary_reg_id"), "525"));
+
+		assertEquals(4100L, exam.get("benVisitID"));
+	}
 }
