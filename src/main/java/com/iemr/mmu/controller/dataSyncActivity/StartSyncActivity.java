@@ -41,11 +41,15 @@ import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.dataSyncActivity.DownSyncDataFromServerImpl;
 import com.iemr.mmu.service.dataSyncActivity.DownloadDataFromServerImpl;
 import com.iemr.mmu.service.dataSyncActivity.DownloadDataFromServerTransactionalImpl;
-import com.iemr.mmu.service.dataSyncActivity.AutoSyncService;
 import com.iemr.mmu.service.dataSyncActivity.UploadDataToServerImpl;
-import com.iemr.mmu.service.dataSyncActivity.UploadInProgressException;
+import com.iemr.mmu.service.dataSyncActivity.DataSyncRepository;
+import com.iemr.mmu.service.dataSyncActivity.job.ConnectivityMonitor;
+import com.iemr.mmu.service.dataSyncActivity.job.LegacyUploadResponse;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncAlreadyRunningException;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncJobService;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncNotConnectedException;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncRun;
 import com.iemr.mmu.service.dataSyncLayerCentral.DiagnosticDocumentFetchService;
-import com.iemr.mmu.service.dataSyncLayerCentral.DiagnosticDocumentPushServiceImpl;
 import com.iemr.mmu.utils.CookieUtil;
 import com.iemr.mmu.utils.response.OutputResponse;
 
@@ -68,8 +72,6 @@ public class StartSyncActivity {
 	@Autowired
 	private DownloadDataFromServerTransactionalImpl downloadDataFromServerTransactionalImpl;
 	@Autowired
-	private DiagnosticDocumentPushServiceImpl diagnosticDocumentPushServiceImpl;
-	@Autowired
 	private DiagnosticDocumentFetchService diagnosticDocumentFetchService;
 	@Autowired
 	private DownSyncDataFromServerImpl downSyncDataFromServerImpl;
@@ -78,7 +80,11 @@ public class StartSyncActivity {
 	private BenIdAutoTopUpService benIdAutoTopUpService;
 
 	@Autowired
-	private AutoSyncService autoSyncService;
+	private ConnectivityMonitor connectivityMonitor;
+	@Autowired
+	private DataSyncRepository dataSyncRepository;
+	@Autowired
+	private SyncJobService syncJobService;
 
 	private static final String GROUP_ID = "groupID";
 	private static final String PROVIDER_SERVICE_MAP_ID = "providerServiceMapID";
@@ -94,19 +100,26 @@ public class StartSyncActivity {
 
 			JSONObject obj = new JSONObject(requestOBJ);
 			if (obj.has("user") && obj.get("user") != null && obj.has("vanID") && obj.get("vanID") != null) {
-				String s = uploadDataToServerImpl.getDataToSyncToServer(obj.getInt("vanID"), obj.getString("user"),
-						serverAuthorization, jwtToken);
-				// if (s != null)
-				response.setResponse(s);
+				// the upload runs as a sync job; this call waits for it and answers in the old shape
+				SyncRun run = syncJobService.startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.MANUAL,
+						obj.getString("user"), obj.getInt("vanID"), serverAuthorization);
+				if (run.getOutcome() == SyncRun.Outcome.SUCCESS || run.getOutcome() == SyncRun.Outcome.PARTIAL)
+					response.setResponse(LegacyUploadResponse.from(run));
+				else
+					response.setError(5000, run.getMessage() != null ? run.getMessage() : "Data sync did not finish");
 				// internet is up right now: top up the BenID pool if it is low
 				benIdAutoTopUpService.triggerNow();
-				// else
-				// response.setError(5000, "Error in data sync");
 			} else {
 				response.setError(5000, "Invalid request, Either of groupID or user is invalid or null");
 			}
-		} catch (UploadInProgressException e) {
+		} catch (SyncAlreadyRunningException e) {
 			response.setError(OutputResponse.CONFLICT, e.getMessage());
+		} catch (SyncNotConnectedException e) {
+			response.setError(OutputResponse.GENERIC_FAILURE, e.getMessage());
+		} catch (InterruptedException e) {
+			// the service is shutting down while this request waits for its run
+			Thread.currentThread().interrupt();
+			response.setError(OutputResponse.GENERIC_FAILURE, "Data sync was interrupted");
 		} catch (Exception e) {
 			logger.error("Error in data sync : " + e);
 			response.setError(e);
@@ -121,11 +134,22 @@ public class StartSyncActivity {
 			@RequestParam(required = false) Long villageId) {
 		OutputResponse response = new OutputResponse();
 		try {
-			String s = diagnosticDocumentPushServiceImpl.pushPendingDocuments(serverAuthorization);
-			if (s != null)
-				response.setResponse(s);
+			// documents go up as the first step of a sync job (the records follow in the same run); this call
+			// waits for the run and answers for the documents in the old shape
+			SyncRun run = syncJobService.startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.MANUAL, null, null,
+					serverAuthorization);
+			if (run.getOutcome() == SyncRun.Outcome.SUCCESS || run.getOutcome() == SyncRun.Outcome.PARTIAL)
+				response.setResponse(LegacyUploadResponse.documents(run));
 			else
-				response.setError(5000, "Error in diagnostic document push");
+				response.setError(5000, run.getMessage() != null ? run.getMessage() : "Data sync did not finish");
+		} catch (SyncAlreadyRunningException e) {
+			response.setError(OutputResponse.CONFLICT, e.getMessage());
+		} catch (SyncNotConnectedException e) {
+			response.setError(OutputResponse.GENERIC_FAILURE, e.getMessage());
+		} catch (InterruptedException e) {
+			// the service is shutting down while this request waits for its run
+			Thread.currentThread().interrupt();
+			response.setError(OutputResponse.GENERIC_FAILURE, "Data sync was interrupted");
 		} catch (Exception e) {
 			logger.error("Error in diagnostic document push : " + e);
 			response.setError(e);
@@ -217,7 +241,10 @@ public class StartSyncActivity {
 	public String autoSyncStatus() {
 		OutputResponse response = new OutputResponse();
 		try {
-			response.setResponse(autoSyncService.status().toString());
+			// old shape of this call, for a Data Sync screen that still reads it; the new screen reads /sync/status
+			response.setResponse(LegacyUploadResponse.autoStatus(connectivityMonitor.isAutoEnabled(),
+					syncJobService.isRunning(), syncJobService.getLastRun(), dataSyncRepository.getSyncFailures())
+					.toString());
 		} catch (Exception e) {
 			logger.error("Error while getting automatic sync status : " + e);
 			response.setError(e);

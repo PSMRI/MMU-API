@@ -24,16 +24,9 @@ package com.iemr.mmu.service.dataSyncActivity;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mockConstruction;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,35 +36,20 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.InjectMocks;
-import org.mockito.MockedConstruction;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.web.client.ResourceAccessException;
-import org.springframework.web.client.RestTemplate;
 
 import com.iemr.mmu.data.syncActivity_syncLayer.DataSyncGroups;
 import com.iemr.mmu.data.syncActivity_syncLayer.SyncUtilityClass;
 import com.iemr.mmu.repo.syncActivity_syncLayer.DataSyncGroupsRepo;
 import com.iemr.mmu.repo.syncActivity_syncLayer.SyncUtilityClassRepo;
-import com.iemr.mmu.repo.login.MasterVanRepo;
-import com.iemr.mmu.utils.CookieUtil;
 
 class UploadDataToServerImplTest {
 
 	@Mock
-	private DataSyncRepository dataSyncRepository;
-	@Mock
 	private DataSyncGroupsRepo dataSyncGroupsRepo;
 	@Mock
-	private MasterVanRepo masterVanRepo;
-	@Mock
 	private SyncUtilityClassRepo syncutilityClassRepo;
-	@Mock
-	private CookieUtil cookieUtil;
 
 	@InjectMocks
 	private UploadDataToServerImpl service;
@@ -79,8 +57,6 @@ class UploadDataToServerImplTest {
 	@BeforeEach
 	void setUp() {
 		MockitoAnnotations.openMocks(this);
-		ReflectionTestUtils.setField(service, "dataSyncUploadUrl", "http://central/sync");
-		ReflectionTestUtils.setField(service, "BATCH_SIZE", 2);
 	}
 
 	private DataSyncGroups group() {
@@ -110,243 +86,6 @@ class UploadDataToServerImplTest {
 		return rows;
 	}
 
-	/** The central server's per-record acknowledgement for a batch of van serial numbers. */
-	private String recordsResponse(boolean... outcomes) {
-		StringBuilder records = new StringBuilder();
-		for (int i = 0; i < outcomes.length; i++) {
-			if (i > 0) {
-				records.append(",");
-			}
-			records.append("{\"vanSerialNo\":\"").append(i + 1).append("\",\"success\":").append(outcomes[i])
-					.append(outcomes[i] ? "" : ",\"reason\":\"duplicate row\"").append("}");
-		}
-		return "{\"statusCode\":200,\"errorMessage\":\"Success\",\"data\":{\"records\":[" + records + "]}}";
-	}
-
-	/** A server that acknowledges every row of whatever batch it is sent. */
-	private MockedConstruction<RestTemplate> serverAcknowledgingEveryRow() {
-		return mockConstruction(RestTemplate.class, (mock, context) -> when(
-				mock.exchange(anyString(), eq(HttpMethod.POST), any(), eq(String.class))).thenAnswer(invocation -> {
-					org.springframework.http.HttpEntity<?> request = invocation.getArgument(2);
-					com.google.gson.JsonArray syncData = com.google.gson.JsonParser
-							.parseString(String.valueOf(request.getBody())).getAsJsonObject()
-							.getAsJsonArray("syncData");
-					boolean[] outcomes = new boolean[syncData.size()];
-					java.util.Arrays.fill(outcomes, true);
-					return new ResponseEntity<>(recordsResponse(outcomes), HttpStatus.OK);
-				}));
-	}
-
-	private MockedConstruction<RestTemplate> serverAnswering(String body) {
-		return mockConstruction(RestTemplate.class,
-				(mock, context) -> when(mock.exchange(anyString(), eq(HttpMethod.POST), any(), eq(String.class)))
-						.thenReturn(new ResponseEntity<>(body, HttpStatus.OK)));
-	}
-
-	@Nested
-	@DisplayName("uploading a van's data")
-	class Upload {
-
-		@Test
-		void getDataToSyncToServer_reportsThatThereWasNothingToSync() throws Exception {
-			when(dataSyncGroupsRepo.findByDeleted(false)).thenReturn(new ArrayList<>(List.of(group())));
-			when(syncutilityClassRepo.findBySyncTableGroupIDAndDeletedOrderBySyncTableDetailID(1, false))
-					.thenReturn(List.of(table("i_beneficiary")));
-			when(dataSyncRepository.getDataForGivenSchemaAndTable(anyString(), anyString(), anyString()))
-					.thenReturn(new ArrayList<>());
-
-			assertEquals("No data to sync", service.getDataToSyncToServer(1, "nurse", "auth", "token"));
-		}
-
-		@Test
-		void getDataToSyncToServer_reportsACompletelySuccessfulSync() throws Exception {
-			when(dataSyncGroupsRepo.findByDeleted(false)).thenReturn(new ArrayList<>(List.of(group())));
-			when(syncutilityClassRepo.findBySyncTableGroupIDAndDeletedOrderBySyncTableDetailID(1, false))
-					.thenReturn(List.of(table("i_beneficiary")));
-			when(dataSyncRepository.getDataForGivenSchemaAndTable(anyString(), anyString(), anyString()))
-					.thenReturn(rows(2));
-
-			try (MockedConstruction<RestTemplate> rest = serverAnswering(recordsResponse(true, true))) {
-				String response = service.getDataToSyncToServer(1, "nurse", "auth", "token");
-
-				assertTrue(response.contains("Data sync completed successfully"));
-				assertTrue(response.contains("\"status\" : \"completed\""));
-			}
-			verify(dataSyncRepository).updateProcessedFlagInVan(eq("db_iemr"), eq("i_beneficiary"), any(),
-					eq("VanSerialNo"), eq("nurse"), eq("P"), eq("null"));
-		}
-
-		@Test
-		void getDataToSyncToServer_reportsAPartiallySuccessfulTable() throws Exception {
-			when(dataSyncGroupsRepo.findByDeleted(false)).thenReturn(new ArrayList<>(List.of(group())));
-			when(syncutilityClassRepo.findBySyncTableGroupIDAndDeletedOrderBySyncTableDetailID(1, false))
-					.thenReturn(List.of(table("i_beneficiary")));
-			when(dataSyncRepository.getDataForGivenSchemaAndTable(anyString(), anyString(), anyString()))
-					.thenReturn(rows(2));
-
-			try (MockedConstruction<RestTemplate> rest = serverAnswering(recordsResponse(true, false))) {
-				String response = service.getDataToSyncToServer(1, "nurse", "auth", "token");
-
-				assertTrue(response.contains("\"status\" : \"partial\""), response);
-				assertTrue(response.contains("\"failedRecords\" : 1"), response);
-			}
-			verify(dataSyncRepository).updateProcessedFlagInVan(anyString(), anyString(), any(), anyString(),
-					anyString(), eq("F"), eq("duplicate row"));
-		}
-
-		@Test
-		void getDataToSyncToServer_reportsATableThatFailedEntirely() throws Exception {
-			when(dataSyncGroupsRepo.findByDeleted(false)).thenReturn(new ArrayList<>(List.of(group())));
-			when(syncutilityClassRepo.findBySyncTableGroupIDAndDeletedOrderBySyncTableDetailID(1, false))
-					.thenReturn(List.of(table("i_beneficiary")));
-			when(dataSyncRepository.getDataForGivenSchemaAndTable(anyString(), anyString(), anyString()))
-					.thenReturn(rows(2));
-
-			try (MockedConstruction<RestTemplate> rest = serverAnswering(recordsResponse(false, false))) {
-				String response = service.getDataToSyncToServer(1, "nurse", "auth", "token");
-
-				assertTrue(response.contains("Data sync completed with failures"), response);
-				assertTrue(response.contains("\"status\" : \"failed\""), response);
-			}
-		}
-
-		@Test
-		void getDataToSyncToServer_splitsALargeTableIntoBatchesAndARemainder() throws Exception {
-			when(dataSyncGroupsRepo.findByDeleted(false)).thenReturn(new ArrayList<>(List.of(group())));
-			when(syncutilityClassRepo.findBySyncTableGroupIDAndDeletedOrderBySyncTableDetailID(1, false))
-					.thenReturn(List.of(table("i_beneficiary")));
-			when(dataSyncRepository.getDataForGivenSchemaAndTable(anyString(), anyString(), anyString()))
-					.thenReturn(rows(3));
-
-			try (MockedConstruction<RestTemplate> rest = serverAcknowledgingEveryRow()) {
-				String response = service.getDataToSyncToServer(1, "nurse", "auth", "token");
-
-				assertTrue(response.contains("Data sync completed successfully"), response);
-				assertTrue(response.contains("\"totalRecords\" : 3"), response);
-			}
-		}
-
-		@Test
-		void getDataToSyncToServer_stopsTheTableWhenTheServerReportsAnError() throws Exception {
-			when(dataSyncGroupsRepo.findByDeleted(false)).thenReturn(new ArrayList<>(List.of(group())));
-			when(syncutilityClassRepo.findBySyncTableGroupIDAndDeletedOrderBySyncTableDetailID(1, false))
-					.thenReturn(List.of(table("i_beneficiary")));
-			when(dataSyncRepository.getDataForGivenSchemaAndTable(anyString(), anyString(), anyString()))
-					.thenReturn(rows(2));
-
-			String error = "{\"statusCode\":500,\"errorMessage\":\"Central server unavailable\"}";
-			try (MockedConstruction<RestTemplate> rest = serverAnswering(error)) {
-				String response = service.getDataToSyncToServer(1, "nurse", "auth", "token");
-
-				assertTrue(response.contains("Data sync completed with failures"), response);
-				assertTrue(response.contains("\"status\" : \"failed\""), response);
-			}
-			verify(dataSyncRepository).updateProcessedFlagInVan(anyString(), anyString(), any(), anyString(),
-					anyString(), eq("F"), eq("Central server unavailable"));
-		}
-	}
-
-	@Nested
-	@DisplayName("sending one batch to the central server")
-	class SendBatch {
-
-		@Test
-		void syncDataToServer_reportsSuccessForEveryAcknowledgedRecord() throws Exception {
-			when(masterVanRepo.getFacilityID(1)).thenReturn(5);
-
-			try (MockedConstruction<RestTemplate> rest = serverAnswering(recordsResponse(true, true))) {
-				Map<String, Object> result = service.syncDataToServer(1, "db_iemr", "i_beneficiary", "VanSerialNo",
-						"VanSerialNo", rows(2), "nurse", "auth", "token");
-
-				assertEquals("Data successfully synced", result.get("status"));
-				assertEquals(2, result.get("successCount"));
-				assertEquals(0, result.get("failCount"));
-			}
-		}
-
-		@Test
-		void syncDataToServer_reportsAPartialSuccess() throws Exception {
-			try (MockedConstruction<RestTemplate> rest = serverAnswering(recordsResponse(true, false))) {
-				assertEquals("Partial success", service.syncDataToServer(1, "db_iemr", "i_beneficiary",
-						"VanSerialNo", "VanSerialNo", rows(2), "nurse", "auth", "token").get("status"));
-			}
-		}
-
-		@Test
-		void syncDataToServer_acceptsTheBeneficiaryIdMappingAcknowledgement() throws Exception {
-			String body = "{\"statusCode\":200,\"errorMessage\":\"Success\","
-					+ "\"data\":{\"response\":\"Data sync success\"}}";
-
-			try (MockedConstruction<RestTemplate> rest = serverAnswering(body)) {
-				Map<String, Object> result = service.syncDataToServer(1, "db_iemr", "m_beneficiaryregidmapping",
-						"VanSerialNo", "VanSerialNo", rows(2), "nurse", "auth", "token");
-
-				assertEquals("Data successfully synced", result.get("status"));
-				assertEquals(2, result.get("successCount"));
-			}
-		}
-
-		@Test
-		void syncDataToServer_reportsAFailedBeneficiaryIdMapping() throws Exception {
-			String body = "{\"statusCode\":200,\"errorMessage\":\"Success\",\"data\":{\"response\":\"rejected\"}}";
-
-			try (MockedConstruction<RestTemplate> rest = serverAnswering(body)) {
-				Map<String, Object> result = service.syncDataToServer(1, "db_iemr", "m_beneficiaryregidmapping",
-						"VanSerialNo", "VanSerialNo", rows(2), "nurse", "auth", "token");
-
-				assertEquals("Sync failed", result.get("status"));
-				assertEquals(2, result.get("failCount"));
-			}
-		}
-
-		@Test
-		void syncDataToServer_reportsAnUnparseableServerResponse() throws Exception {
-			try (MockedConstruction<RestTemplate> rest = serverAnswering("not json")) {
-				Map<String, Object> result = service.syncDataToServer(1, "db_iemr", "i_beneficiary", "VanSerialNo",
-						"VanSerialNo", rows(2), "nurse", "auth", "token");
-
-				assertEquals("Sync failed", result.get("status"));
-			}
-			verify(dataSyncRepository).updateProcessedFlagInVan(anyString(), anyString(), any(), anyString(),
-					anyString(), eq("F"), eq("Invalid server response"));
-		}
-
-		@Test
-		void syncDataToServer_reportsAnEmptyServerResponse() throws Exception {
-			try (MockedConstruction<RestTemplate> rest = mockConstruction(RestTemplate.class,
-					(mock, context) -> when(mock.exchange(anyString(), eq(HttpMethod.POST), any(), eq(String.class)))
-							.thenReturn(new ResponseEntity<>(HttpStatus.OK)))) {
-
-				assertEquals("Sync failed", service.syncDataToServer(1, "db_iemr", "i_beneficiary", "VanSerialNo",
-						"VanSerialNo", rows(2), "nurse", "auth", "token").get("status"));
-			}
-			verify(dataSyncRepository).updateProcessedFlagInVan(anyString(), anyString(), any(), anyString(),
-					anyString(), eq("F"), eq("Empty server response"));
-		}
-
-		@Test
-		void syncDataToServer_reportsAServerThatCannotBeReached() throws Exception {
-			try (MockedConstruction<RestTemplate> rest = mockConstruction(RestTemplate.class,
-					(mock, context) -> when(mock.exchange(anyString(), eq(HttpMethod.POST), any(), eq(String.class)))
-							.thenThrow(new ResourceAccessException("connection refused")))) {
-
-				assertEquals("Sync failed", service.syncDataToServer(1, "db_iemr", "i_beneficiary", "VanSerialNo",
-						"VanSerialNo", rows(2), "nurse", "auth", "token").get("status"));
-			}
-		}
-
-		@Test
-		void syncDataToServer_reportsAnUnexpectedFailure() throws Exception {
-			try (MockedConstruction<RestTemplate> rest = mockConstruction(RestTemplate.class,
-					(mock, context) -> when(mock.exchange(anyString(), eq(HttpMethod.POST), any(), eq(String.class)))
-							.thenThrow(new IllegalStateException("boom")))) {
-
-				assertEquals("Sync failed", service.syncDataToServer(1, "db_iemr", "i_beneficiary", "VanSerialNo",
-						"VanSerialNo", rows(2), "nurse", "auth", "token").get("status"));
-			}
-		}
-	}
-
 	@Nested
 	@DisplayName("sync helpers")
 	class Helpers {
@@ -364,6 +103,12 @@ class UploadDataToServerImplTest {
 		void getVanSerialNoListForSyncedData_joinsTheVanSerialNumbersWithCommas() throws Exception {
 			assertEquals("1,2,3", service.getVanSerialNoListForSyncedData("VanSerialNo", rows(3)).toString());
 			assertEquals("", service.getVanSerialNoListForSyncedData("VanSerialNo", new ArrayList<>()).toString());
+		}
+
+		@Test
+		void getDataSyncGroups_returnsAnEmptyListWhenNoneAreConfigured() {
+			when(dataSyncGroupsRepo.findByDeleted(false)).thenReturn(null);
+			assertTrue(service.getDataSyncGroups().isEmpty());
 		}
 
 		@Test

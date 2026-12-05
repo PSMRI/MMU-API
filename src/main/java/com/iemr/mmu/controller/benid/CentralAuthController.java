@@ -33,6 +33,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.benid.CentralAuthService;
+import com.iemr.mmu.service.dataSyncActivity.job.ConnectivityMonitor;
 import com.iemr.mmu.utils.response.OutputResponse;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -48,6 +49,9 @@ public class CentralAuthController {
 
 	@Autowired
 	private BenIdAutoTopUpService benIdAutoTopUpService;
+
+	@Autowired
+	private ConnectivityMonitor connectivityMonitor;
 
 	@Operation(summary = "Automatic BenID top-up and central connection status")
 	@GetMapping(value = "/status")
@@ -82,6 +86,8 @@ public class CentralAuthController {
 			benIdAutoTopUpService.runInBackground(() -> {
 				if (centralAuthService.capture(userName, password, force)) {
 					benIdAutoTopUpService.triggerNow();
+					// the laptop is connected and online: upload what is waiting
+					connectivityMonitor.afterLogin();
 				}
 			});
 			response.setResponse("accepted");

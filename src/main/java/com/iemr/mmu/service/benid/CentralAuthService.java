@@ -80,10 +80,12 @@ public class CentralAuthService {
 	// also after a restart, so the central account cannot get locked by repeated attempts
 	private static final String REJECTED_FILE_NAME = "central-login-rejected";
 
-	@Value("${stoptb.enforce.vanid:false}")
+	// The laptop keeps a central connection. On StopTB laptops this follows the StopTB van switches; any other
+	// van turns it on with centralAuth.enabled and centralAuth.van.id.
+	@Value("${centralAuth.enabled:${stoptb.enforce.vanid:false}}")
 	private boolean enforceVanID;
 
-	@Value("${stoptb.van.id:0}")
+	@Value("${centralAuth.van.id:${stoptb.van.id:0}}")
 	private int vanID;
 
 	@Value("${centralLoginUrl:}")

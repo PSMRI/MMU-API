@@ -24,7 +24,11 @@ package com.iemr.mmu.controller.dataSyncActivity;
 import com.iemr.mmu.service.dataSyncActivity.DownloadDataFromServerImpl;
 import com.iemr.mmu.service.dataSyncActivity.DownloadDataFromServerTransactionalImpl;
 import com.iemr.mmu.service.dataSyncActivity.UploadDataToServerImpl;
-import com.iemr.mmu.service.dataSyncActivity.UploadInProgressException;
+import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncAlreadyRunningException;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncJobService;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncNotConnectedException;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncRun;
 import com.iemr.mmu.utils.CookieUtil;
 import com.iemr.mmu.utils.response.OutputResponse;
 import com.google.gson.Gson;
@@ -54,6 +58,10 @@ public class StartSyncActivityTest {
     @Mock
     private DownloadDataFromServerTransactionalImpl downloadDataFromServerTransactionalImpl;
     @Mock
+    private SyncJobService syncJobService;
+    @Mock
+    private BenIdAutoTopUpService benIdAutoTopUpService;
+    @Mock
     private Logger logger;
 
     @InjectMocks
@@ -65,22 +73,58 @@ public class StartSyncActivityTest {
         mockMvc = MockMvcBuilders.standaloneSetup(startSyncActivity).build();
     }
 
-    @Test
-    void testStartSyncActivity_success() throws Exception {
-        String requestJson = "{\"vanID\":1,\"user\":\"testUser\",\"groupID\":2}";
-            try (MockedStatic<CookieUtil> cookieUtilMockedStatic = org.mockito.Mockito.mockStatic(CookieUtil.class)) {
-                cookieUtilMockedStatic.when(() -> CookieUtil.getJwtTokenFromCookie(any())).thenReturn("jwtToken");
-        when(uploadDataToServerImpl.getDataToSyncToServer(eq(1), eq("testUser"), anyString(), anyString())).thenReturn("success");
-        mockMvc.perform(post("/dataSyncActivity/van-to-server")
+    private org.springframework.test.web.servlet.ResultActions upload() throws Exception {
+        return mockMvc.perform(post("/dataSyncActivity/van-to-server")
             .contentType("application/json")
             .accept("application/json")
             .header("Authorization", "auth")
             .header("ServerAuthorization", "serverAuth")
-            .content(requestJson))
-            .andExpect(status().isOk())
-            .andExpect(content().string(org.hamcrest.Matchers.containsString("success")));
+            .content("{\"vanID\":1,\"user\":\"testUser\",\"groupID\":2}"));
     }
-}
+
+    private SyncRun finishedRun(SyncRun.Outcome outcome, String message) {
+        SyncRun run = new SyncRun(SyncRun.Scope.UPLOAD, SyncRun.Trigger.MANUAL, "testUser", 1L);
+        run.setOutcome(outcome);
+        run.setMessage(message);
+        return run;
+    }
+
+    @Test
+    void testStartSyncActivity_runsTheUploadAsASyncJobAndAnswersInTheOldShape() throws Exception {
+        SyncRun run = finishedRun(SyncRun.Outcome.SUCCESS, null);
+        SyncRun.Item item = new SyncRun.Item(0, SyncRun.STEP_RECORDS, 2, "Visit", "db_iemr", "t_benvisitdetail", 3);
+        item.add(3, 0, null);
+        item.setStatus(SyncRun.ItemStatus.DONE);
+        run.getItems().add(item);
+        when(syncJobService.startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.MANUAL, "testUser", 1, "serverAuth"))
+                .thenReturn(run);
+        upload().andExpect(status().isOk())
+            .andExpect(content().string(org.hamcrest.Matchers.containsString("Data sync completed successfully")))
+            .andExpect(content().string(org.hamcrest.Matchers.containsString("\"syncTableGroupID\":2")));
+        org.mockito.Mockito.verify(benIdAutoTopUpService).triggerNow();
+    }
+
+    @Test
+    void testStartSyncActivity_nothingToSync() throws Exception {
+        when(syncJobService.startAndWait(any(), any(), anyString(), any(), anyString()))
+                .thenReturn(finishedRun(SyncRun.Outcome.SUCCESS, null));
+        upload().andExpect(content().string(org.hamcrest.Matchers.containsString("No data to sync")));
+    }
+
+    @Test
+    void testStartSyncActivity_interruptedRunIsReportedAsAnError() throws Exception {
+        when(syncJobService.startAndWait(any(), any(), anyString(), any(), anyString()))
+                .thenReturn(finishedRun(SyncRun.Outcome.INTERRUPTED, "No connection to the central server"));
+        upload().andExpect(content().string(org.hamcrest.Matchers.containsString("No connection to the central server")))
+            .andExpect(content().string(org.hamcrest.Matchers.containsString("\"statusCode\":5000")));
+    }
+
+    @Test
+    void testStartSyncActivity_notConnected() throws Exception {
+        when(syncJobService.startAndWait(any(), any(), anyString(), any(), anyString()))
+                .thenThrow(new SyncNotConnectedException());
+        upload().andExpect(content().string(org.hamcrest.Matchers.containsString("Not connected to the central server")));
+    }
 
     @Test
     void testStartSyncActivity_missingFields() throws Exception {
@@ -97,38 +141,20 @@ public class StartSyncActivityTest {
 
     @Test
     void testStartSyncActivity_uploadAlreadyRunning() throws Exception {
-        String requestJson = "{\"vanID\":1,\"user\":\"testUser\",\"groupID\":2}";
-        try (MockedStatic<CookieUtil> cookieUtilMockedStatic = org.mockito.Mockito.mockStatic(CookieUtil.class)) {
-            cookieUtilMockedStatic.when(() -> CookieUtil.getJwtTokenFromCookie(any())).thenReturn("jwtToken");
-            when(uploadDataToServerImpl.getDataToSyncToServer(eq(1), eq("testUser"), anyString(), anyString()))
-                    .thenThrow(new UploadInProgressException());
-            mockMvc.perform(post("/dataSyncActivity/van-to-server")
-                .contentType("application/json")
-                .accept("application/json")
-                .header("Authorization", "auth")
-                .header("ServerAuthorization", "serverAuth")
-                .content(requestJson))
-                .andExpect(status().isOk())
-                .andExpect(content().string(org.hamcrest.Matchers.containsString("already in progress")))
-                .andExpect(content().string(org.hamcrest.Matchers.containsString("\"statusCode\":409")));
-        }
+        when(syncJobService.startAndWait(any(), any(), anyString(), any(), anyString()))
+                .thenThrow(new SyncAlreadyRunningException());
+        upload().andExpect(status().isOk())
+            .andExpect(content().string(org.hamcrest.Matchers.containsString("already in progress")))
+            .andExpect(content().string(org.hamcrest.Matchers.containsString("\"statusCode\":409")));
     }
 
     @Test
     void testStartSyncActivity_exception() throws Exception {
-        String requestJson = "{\"vanID\":1,\"user\":\"testUser\",\"groupID\":2}";
-            try (MockedStatic<CookieUtil> cookieUtilMockedStatic = org.mockito.Mockito.mockStatic(CookieUtil.class)) {
-                cookieUtilMockedStatic.when(() -> CookieUtil.getJwtTokenFromCookie(any())).thenThrow(new RuntimeException("fail"));
-    mockMvc.perform(post("/dataSyncActivity/van-to-server")
-        .contentType("application/json")
-        .accept("application/json")
-        .header("Authorization", "auth")
-        .header("ServerAuthorization", "serverAuth")
-        .content(requestJson))
-        .andExpect(status().isOk())
-        .andExpect(content().string(org.hamcrest.Matchers.containsString("fail")));
+        when(syncJobService.startAndWait(any(), any(), anyString(), any(), anyString()))
+                .thenThrow(new RuntimeException("fail"));
+        upload().andExpect(status().isOk())
+            .andExpect(content().string(org.hamcrest.Matchers.containsString("fail")));
     }
-}
 
     @Test
     void testGetSyncGroupDetails_success() throws Exception {
