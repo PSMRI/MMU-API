@@ -85,7 +85,8 @@ public class SyncJobController {
 			response.setResponse(new JSONObject().put("runId", run.getId()).put("scope", run.getScope().name())
 					.put("alreadyRunning", alreadyRunning).toString());
 		} catch (SyncNotConnectedException e) {
-			response.setError(OutputResponse.USERID_FAILURE, e.getMessage());
+			// not 5002: the screen treats that code as an expired laptop session and logs the user out
+			response.setError(OutputResponse.GENERIC_FAILURE, e.getMessage());
 		} catch (IllegalArgumentException e) {
 			response.setError(OutputResponse.GENERIC_FAILURE, "Invalid request: " + e.getMessage());
 		} catch (Exception e) {

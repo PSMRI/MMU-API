@@ -115,7 +115,7 @@ public class StartSyncActivity {
 		} catch (SyncAlreadyRunningException e) {
 			response.setError(OutputResponse.CONFLICT, e.getMessage());
 		} catch (SyncNotConnectedException e) {
-			response.setError(OutputResponse.USERID_FAILURE, e.getMessage());
+			response.setError(OutputResponse.GENERIC_FAILURE, e.getMessage());
 		} catch (Exception e) {
 			logger.error("Error in data sync : " + e);
 			response.setError(e);
@@ -141,7 +141,7 @@ public class StartSyncActivity {
 		} catch (SyncAlreadyRunningException e) {
 			response.setError(OutputResponse.CONFLICT, e.getMessage());
 		} catch (SyncNotConnectedException e) {
-			response.setError(OutputResponse.USERID_FAILURE, e.getMessage());
+			response.setError(OutputResponse.GENERIC_FAILURE, e.getMessage());
 		} catch (Exception e) {
 			logger.error("Error in diagnostic document push : " + e);
 			response.setError(e);
