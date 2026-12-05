@@ -65,6 +65,30 @@ public final class LegacyUploadResponse {
 		return NO_DATA;
 	}
 
+	/** The answer of the old GET /dataSyncActivity/autoSyncStatus call. */
+	public static JSONObject autoStatus(boolean autoEnabled, boolean running, SyncRun lastRun,
+			List<Map<String, Object>> failures) {
+		JSONObject s = new JSONObject();
+		s.put("enabled", autoEnabled);
+		s.put("uploadEnabled", autoEnabled);
+		s.put("uploadInProgress", running);
+		s.put("masterDownloadEnabled", false);
+		s.put("inventoryDownloadEnabled", false);
+		s.put("lastUploadAt", lastRun == null ? 0 : lastRun.getFinishedAt());
+		s.put("lastUploadResult", lastRun == null ? JSONObject.NULL : lastRun.getOutcome().name());
+		s.put("lastMasterDownloadAt", 0);
+		s.put("lastMasterDownloadResult", JSONObject.NULL);
+		s.put("lastInventoryDownloadAt", 0);
+		s.put("lastInventoryDownloadResult", JSONObject.NULL);
+		s.put("lastError", lastRun == null || lastRun.getMessage() == null ? JSONObject.NULL : lastRun.getMessage());
+		long failedRows = 0;
+		for (Map<String, Object> f : failures)
+			failedRows += ((Number) f.get("failedRows")).longValue();
+		s.put("failedRows", failedRows);
+		s.put("failures", new JSONArray(failures));
+		return s;
+	}
+
 	public static String from(SyncRun run) {
 		Map<Integer, List<SyncRun.Item>> byGroup = new LinkedHashMap<>();
 		boolean hasData = false;

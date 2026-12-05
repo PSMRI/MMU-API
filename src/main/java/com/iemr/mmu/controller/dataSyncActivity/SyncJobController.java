@@ -38,6 +38,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.iemr.mmu.service.dataSyncActivity.DataSyncRepository;
 import com.iemr.mmu.service.dataSyncLayerCentral.DiagnosticDocumentRepository;
+import com.iemr.mmu.service.dataSyncActivity.job.ConnectivityMonitor;
 import com.iemr.mmu.service.dataSyncActivity.job.SyncJobService;
 import com.iemr.mmu.service.dataSyncActivity.job.SyncNotConnectedException;
 import com.iemr.mmu.service.dataSyncActivity.job.SyncRun;
@@ -58,6 +59,9 @@ public class SyncJobController {
 
 	@Autowired
 	private SyncJobService syncJobService;
+
+	@Autowired
+	private ConnectivityMonitor connectivityMonitor;
 
 	@Autowired
 	private DataSyncRepository dataSyncRepository;
@@ -96,7 +100,7 @@ public class SyncJobController {
 	public String status() {
 		OutputResponse response = new OutputResponse();
 		try {
-			response.setResponse(syncJobService.status().toString());
+			response.setResponse(syncJobService.status().put("auto", connectivityMonitor.status()).toString());
 		} catch (Exception e) {
 			logger.error("Error while reading data sync status : {}", e.getMessage(), e);
 			response.setError(e);
@@ -109,7 +113,9 @@ public class SyncJobController {
 	public String summary() {
 		OutputResponse response = new OutputResponse();
 		try {
-			response.setResponse(syncJobService.summary().toString());
+			JSONObject auto = connectivityMonitor.status();
+			response.setResponse(syncJobService.summary().put("autoEnabled", auto.get("enabled"))
+					.put("online", auto.get("online")).toString());
 		} catch (Exception e) {
 			logger.error("Error while reading data sync summary : {}", e.getMessage(), e);
 			response.setError(e);

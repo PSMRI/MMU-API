@@ -45,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.benid.CentralAuthService;
 
 class SyncJobServiceTest {
@@ -55,6 +56,7 @@ class SyncJobServiceTest {
 	private DocumentUploadStep documents;
 	private SyncRunStore store;
 	private PendingCounter pending;
+	private BenIdAutoTopUpService benId;
 
 	@BeforeEach
 	void setUp() throws Exception {
@@ -74,6 +76,8 @@ class SyncJobServiceTest {
 		ReflectionTestUtils.setField(service, "pendingCounter", pending);
 		ReflectionTestUtils.setField(service, "recordUploadStep", records);
 		ReflectionTestUtils.setField(service, "documentUploadStep", documents);
+		benId = mock(BenIdAutoTopUpService.class);
+		ReflectionTestUtils.setField(service, "benIdAutoTopUpService", benId);
 	}
 
 	@AfterEach
@@ -114,6 +118,8 @@ class SyncJobServiceTest {
 		assertTrue(run.getFinishedAt() > 0);
 		verify(pending).invalidate();
 		assertSame(run, service.getLastRun());
+		// central was reachable: the BenID pool is topped up if it is low
+		verify(benId).triggerNow();
 	}
 
 	@Test
@@ -238,6 +244,26 @@ class SyncJobServiceTest {
 
 		assertEquals(SyncRun.Outcome.CANCELLED, run.getOutcome());
 		assertFalse(service.cancel());
+	}
+
+	@Test
+	void listenersAreToldWhenARunIsClosed() throws Exception {
+		java.util.List<SyncRun> closed = new java.util.ArrayList<>();
+		service.addRunListener(closed::add);
+
+		SyncRun run = runWithKey();
+
+		assertEquals(java.util.List.of(run), closed);
+		assertFalse(service.isRunning());
+	}
+
+	@Test
+	void anInterruptedRunDoesNotTopUpBenIds() throws Exception {
+		doThrow(new SyncInterruptedException(CentralHttp.NO_CONNECTION)).when(records).run(any());
+
+		runWithKey();
+
+		verify(benId, never()).triggerNow();
 	}
 
 	@Test

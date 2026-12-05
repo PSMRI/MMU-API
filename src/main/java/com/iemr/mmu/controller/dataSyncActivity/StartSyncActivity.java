@@ -41,8 +41,9 @@ import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.dataSyncActivity.DownSyncDataFromServerImpl;
 import com.iemr.mmu.service.dataSyncActivity.DownloadDataFromServerImpl;
 import com.iemr.mmu.service.dataSyncActivity.DownloadDataFromServerTransactionalImpl;
-import com.iemr.mmu.service.dataSyncActivity.AutoSyncService;
 import com.iemr.mmu.service.dataSyncActivity.UploadDataToServerImpl;
+import com.iemr.mmu.service.dataSyncActivity.DataSyncRepository;
+import com.iemr.mmu.service.dataSyncActivity.job.ConnectivityMonitor;
 import com.iemr.mmu.service.dataSyncActivity.job.LegacyUploadResponse;
 import com.iemr.mmu.service.dataSyncActivity.job.SyncAlreadyRunningException;
 import com.iemr.mmu.service.dataSyncActivity.job.SyncJobService;
@@ -79,7 +80,9 @@ public class StartSyncActivity {
 	private BenIdAutoTopUpService benIdAutoTopUpService;
 
 	@Autowired
-	private AutoSyncService autoSyncService;
+	private ConnectivityMonitor connectivityMonitor;
+	@Autowired
+	private DataSyncRepository dataSyncRepository;
 	@Autowired
 	private SyncJobService syncJobService;
 
@@ -230,7 +233,10 @@ public class StartSyncActivity {
 	public String autoSyncStatus() {
 		OutputResponse response = new OutputResponse();
 		try {
-			response.setResponse(autoSyncService.status().toString());
+			// old shape of this call, for a Data Sync screen that still reads it; the new screen reads /sync/status
+			response.setResponse(LegacyUploadResponse.autoStatus(connectivityMonitor.isAutoEnabled(),
+					syncJobService.isRunning(), syncJobService.getLastRun(), dataSyncRepository.getSyncFailures())
+					.toString());
 		} catch (Exception e) {
 			logger.error("Error while getting automatic sync status : " + e);
 			response.setError(e);

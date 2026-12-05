@@ -23,9 +23,11 @@ package com.iemr.mmu.service.dataSyncActivity.job;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -35,6 +37,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.benid.CentralAuthService;
 
 import jakarta.annotation.PostConstruct;
@@ -63,6 +66,9 @@ public class SyncJobService {
 	private PendingCounter pendingCounter;
 
 	@Autowired
+	private BenIdAutoTopUpService benIdAutoTopUpService;
+
+	@Autowired
 	private DocumentUploadStep documentUploadStep;
 
 	@Autowired
@@ -75,6 +81,7 @@ public class SyncJobService {
 	private volatile SyncContext activeContext;
 	private volatile Future<?> activeFuture;
 	private volatile SyncRun lastRun;
+	private final List<Consumer<SyncRun>> runListeners = new CopyOnWriteArrayList<>();
 
 	// own thread: a long upload must not hold a request thread or the shared scheduler thread
 	private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
@@ -95,6 +102,11 @@ public class SyncJobService {
 		if (ctx != null)
 			ctx.cancel();
 		worker.shutdownNow();
+	}
+
+	/** The listener is called on the job thread after every run, when the run is closed. */
+	public void addRunListener(Consumer<SyncRun> listener) {
+		runListeners.add(listener);
 	}
 
 	/** The steps of a scope, in the order they run. */
@@ -204,6 +216,9 @@ public class SyncJobService {
 				step.run(ctx);
 			}
 			run.setOutcome(hasProblems(run) ? SyncRun.Outcome.PARTIAL : SyncRun.Outcome.SUCCESS);
+			if (run.getScope() == SyncRun.Scope.UPLOAD)
+				// central was reachable just now: top up the BenID pool if it is low (on its own thread)
+				benIdAutoTopUpService.triggerNow();
 		} catch (SyncInterruptedException e) {
 			run.setOutcome(SyncRun.Outcome.INTERRUPTED);
 			run.setMessage(e.getMessage());
@@ -231,6 +246,13 @@ public class SyncJobService {
 			lastRun = run;
 			activeContext = null;
 			activeRun = null;
+			for (Consumer<SyncRun> listener : runListeners) {
+				try {
+					listener.accept(run);
+				} catch (Exception e) {
+					logger.warn("Sync run listener failed: {}", e.getMessage());
+				}
+			}
 			logger.info("Sync run {} finished: {} ({} of {} done, {} not accepted)", run.getId(), run.getOutcome(),
 					run.getDone(), run.getTotal(), run.getRejected());
 		}
@@ -263,6 +285,11 @@ public class SyncJobService {
 		connection.put("lastError", error == null ? JSONObject.NULL : error);
 		s.put("connection", connection);
 		s.put("pending", pendingCounter.summary());
+		try {
+			s.put("benId", benIdAutoTopUpService.status());
+		} catch (Exception e) {
+			logger.debug("BenID status not available: {}", e.getMessage());
+		}
 		SyncRun run = activeRun;
 		s.put("run", run == null ? JSONObject.NULL : run.toJson());
 		SyncRun last = getLastRun();
