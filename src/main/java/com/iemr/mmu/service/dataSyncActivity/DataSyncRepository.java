@@ -166,6 +166,19 @@ public class DataSyncRepository {
 		return found.isEmpty() ? null : found.get(0);
 	}
 
+	/**
+	 * Rows waiting to be uploaded that have no value in the table's sync key (for many tables VanSerialNo, which
+	 * is filled after the insert). Such a row cannot be marked as uploaded, and central has no key to match it
+	 * on, so sending it would create a new copy on every run. It is left out of the upload and reported.
+	 */
+	public int countPendingWithoutKey(String schema, String table, String keyColumn) {
+		Integer count = getJdbcTemplate().queryForObject("SELECT COUNT(*) FROM "
+				+ SqlIdentifierValidator.validatedSchemaName(schema) + "."
+				+ SqlIdentifierValidator.validatedTableName(table) + uploadFilter(table) + " AND "
+				+ SqlIdentifierValidator.validatedColumnName(keyColumn) + " IS NULL", Integer.class);
+		return count == null ? 0 : count;
+	}
+
 	/** The database clock, to the second. */
 	public String databaseNow() {
 		return getJdbcTemplate().queryForObject("SELECT DATE_FORMAT(NOW(), " + LAST_MOD_FORMAT + ")", String.class);
@@ -192,7 +205,9 @@ public class DataSyncRepository {
 					+ LAST_MOD_FORMAT + "), '')";
 			query.append(", ").append(lastMod).append(" AS ").append(LAST_MOD_ALIAS);
 		}
-		query.append(" FROM ").append(schema).append(".").append(table).append(uploadFilter(table));
+		// a row without its key cannot be paged or marked, see countPendingWithoutKey
+		query.append(" FROM ").append(schema).append(".").append(table).append(uploadFilter(table)).append(" AND ")
+				.append(key).append(" IS NOT NULL ");
 		if (lastMod != null && readAt != null) {
 			query.append(" AND ").append(lastMod).append(" <> ? ");
 			params.add(readAt);

@@ -222,6 +222,18 @@ public class RecordUploadStep implements SyncStep {
 			if (page.size() < pageSize || afterKey == null)
 				break;
 		}
+		if (stopReason == null) {
+			try {
+				int withoutKey = dataSyncRepository.countPendingWithoutKey(schema, table, keyColumn);
+				if (withoutKey > 0) {
+					logger.warn("{}.{}: {} row(s) waiting have no {} and were not sent", schema, table, withoutKey,
+							keyColumn);
+					stopReason = withoutKey + " row(s) have no " + keyColumn + " and cannot be sent";
+				}
+			} catch (Exception e) {
+				logger.debug("{}.{}: rows without key not counted: {}", schema, table, e.getMessage());
+			}
+		}
 		if (stopReason != null && ut.item.getAccepted() == 0)
 			ctx.finished(ut.item, SyncRun.ItemStatus.FAILED, stopReason);
 		else if (stopReason != null)

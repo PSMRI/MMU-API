@@ -271,6 +271,23 @@ class RecordUploadStepTest {
 	}
 
 	@Test
+	void rowsWithoutTheirSyncKeyAreReportedAndNotSent() throws Exception {
+		tables("t_visit");
+		waiting("t_visit", rows(1, 2));
+		when(repo.countPendingUpload("db_iemr", "t_visit")).thenReturn(5);
+		when(repo.countPendingWithoutKey("db_iemr", "t_visit", "VisitID")).thenReturn(3);
+		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn(records("1:ok", "2:ok"));
+
+		planAndRun();
+
+		SyncRun.Item item = item("t_visit");
+		assertEquals(SyncRun.ItemStatus.PARTIAL, item.getStatus());
+		assertEquals(2, item.getAccepted());
+		assertEquals(5, item.getTotal());
+		assertEquals("3 row(s) have no VisitID and cannot be sent", item.getFirstReason());
+	}
+
+	@Test
 	void aTableWithNothingWaitingIsSkippedAndNotRead() throws Exception {
 		tables("t_visit");
 		when(repo.countPendingUpload("db_iemr", "t_visit")).thenReturn(0);
