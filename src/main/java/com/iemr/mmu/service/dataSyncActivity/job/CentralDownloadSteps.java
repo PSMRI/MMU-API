@@ -55,6 +55,10 @@ public class CentralDownloadSteps {
 
 	static final long POLL_MS = 2000L;
 
+	// every call of the download has its own timeout; this is the limit for the whole of it, so that a download
+	// that stops moving does not hold the sync job for ever
+	static final long MASTERS_MAX_WAIT_MS = 60 * 60_000L;
+
 	@Autowired
 	private NikshaySyncStatusService nikshaySyncStatusService;
 
@@ -186,10 +190,15 @@ public class CentralDownloadSteps {
 			throw new IllegalStateException("A master download is already in progress");
 		// the download works on its own thread; wait here until every table is done
 		await(() -> {
+			long deadline = System.currentTimeMillis() + MASTERS_MAX_WAIT_MS;
 			int[] counts;
 			do {
 				Thread.sleep(500);
 				counts = DownloadDataFromServerImpl.getDownloadCounts();
+				if (System.currentTimeMillis() > deadline)
+					throw new IllegalStateException("The master download did not finish in "
+							+ (MASTERS_MAX_WAIT_MS / 60_000) + " minutes (" + counts[1] + " of " + counts[0]
+							+ " tables done)");
 			} while (counts[1] < counts[0]);
 			return null;
 		}, () -> {

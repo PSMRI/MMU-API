@@ -24,6 +24,7 @@ package com.iemr.mmu.service.dataSyncActivity.job;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -96,7 +97,7 @@ public class ConnectivityMonitor {
 	private volatile long lastCheckAt;
 	private volatile long startAt;
 	private volatile SyncRun.Trigger startTrigger;
-	private volatile int failureCount;
+	private final AtomicInteger failureCount = new AtomicInteger();
 	private volatile long nextAttemptAt;
 
 	// own thread: the probe waits on the network and the pending check reads every upload table
@@ -178,19 +179,19 @@ public class ConnectivityMonitor {
 		boolean wentThrough = run.getOutcome() == SyncRun.Outcome.SUCCESS
 				|| run.getOutcome() == SyncRun.Outcome.PARTIAL;
 		if (wentThrough || run.getTrigger() == SyncRun.Trigger.MANUAL) {
-			failureCount = 0;
+			failureCount.set(0);
 			nextAttemptAt = 0;
 			return;
 		}
 		if (run.getOutcome() == SyncRun.Outcome.CANCELLED)
 			return;
-		long base = retryDelaysMs[Math.min(failureCount, retryDelaysMs.length - 1)];
+		long base = retryDelaysMs[Math.min(failureCount.get(), retryDelaysMs.length - 1)];
 		// +/-20% so that many laptops do not all retry at the same moment after an outage
 		long delay = base <= 0 ? 0 : (long) (base * ThreadLocalRandom.current().nextDouble(0.8, 1.2));
-		failureCount++;
+		int attempt = failureCount.incrementAndGet();
 		nextAttemptAt = System.currentTimeMillis() + delay;
 		logger.info("Automatic sync waits {} s before the next start (attempt {} did not go through)", delay / 1000,
-				failureCount);
+				attempt);
 	}
 
 	public JSONObject status() {

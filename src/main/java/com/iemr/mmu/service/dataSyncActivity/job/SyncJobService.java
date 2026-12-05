@@ -37,6 +37,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import com.iemr.mmu.data.syncActivity_syncLayer.TempVan;
+import com.iemr.mmu.repo.syncActivity_syncLayer.TempVanRepo;
 import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.benid.CentralAuthService;
 
@@ -64,6 +66,9 @@ public class SyncJobService {
 
 	@Autowired
 	private PendingCounter pendingCounter;
+
+	@Autowired
+	private TempVanRepo tempVanRepo;
 
 	@Autowired
 	private BenIdAutoTopUpService benIdAutoTopUpService;
@@ -156,6 +161,8 @@ public class SyncJobService {
 		if (centralAuthService.isEnabled())
 			vanID = centralAuthService.getVanID();
 		if (vanID == null)
+			vanID = theVanOfThisServer();
+		if (vanID == null)
 			throw new IllegalArgumentException("vanID is missing");
 		if (user == null || user.isBlank())
 			user = centralAuthService.getConnectedUser();
@@ -174,6 +181,17 @@ public class SyncJobService {
 		logger.info("Sync run {} started: scope {}, trigger {}, user {}, vanID {}", run.getId(), scope, trigger,
 				user, vanID);
 		return run;
+	}
+
+	/** A van server holds exactly one van in its local van table; a caller that names none means that one. */
+	private Integer theVanOfThisServer() {
+		try {
+			List<TempVan> vans = tempVanRepo.getVanID();
+			return vans != null && vans.size() == 1 ? vans.get(0).getVanID() : null;
+		} catch (Exception e) {
+			logger.warn("Van of this server not read: {}", e.getMessage());
+			return null;
+		}
 	}
 
 	/** Starts a run and waits for it. Throws SyncAlreadyRunningException when another run is active. */
@@ -195,10 +213,13 @@ public class SyncJobService {
 		return run;
 	}
 
-	/** Asks the active run to stop after the batch it is sending. */
+	/**
+	 * Asks the active upload to stop after the batch it is sending. A download from central cannot be stopped
+	 * part-way (its tables would be left half refreshed), so it is left to finish and false is returned.
+	 */
 	public boolean cancel() {
 		SyncContext ctx = activeContext;
-		if (ctx == null || !ctx.getRun().isRunning())
+		if (ctx == null || !ctx.getRun().isRunning() || ctx.getRun().getScope() != SyncRun.Scope.UPLOAD)
 			return false;
 		ctx.cancel();
 		return true;

@@ -116,6 +116,10 @@ public class StartSyncActivity {
 			response.setError(OutputResponse.CONFLICT, e.getMessage());
 		} catch (SyncNotConnectedException e) {
 			response.setError(OutputResponse.GENERIC_FAILURE, e.getMessage());
+		} catch (InterruptedException e) {
+			// the service is shutting down while this request waits for its run
+			Thread.currentThread().interrupt();
+			response.setError(OutputResponse.GENERIC_FAILURE, "Data sync was interrupted");
 		} catch (Exception e) {
 			logger.error("Error in data sync : " + e);
 			response.setError(e);
@@ -142,6 +146,10 @@ public class StartSyncActivity {
 			response.setError(OutputResponse.CONFLICT, e.getMessage());
 		} catch (SyncNotConnectedException e) {
 			response.setError(OutputResponse.GENERIC_FAILURE, e.getMessage());
+		} catch (InterruptedException e) {
+			// the service is shutting down while this request waits for its run
+			Thread.currentThread().interrupt();
+			response.setError(OutputResponse.GENERIC_FAILURE, "Data sync was interrupted");
 		} catch (Exception e) {
 			logger.error("Error in diagnostic document push : " + e);
 			response.setError(e);

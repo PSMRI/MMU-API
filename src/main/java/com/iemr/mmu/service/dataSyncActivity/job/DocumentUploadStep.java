@@ -90,6 +90,10 @@ public class DocumentUploadStep implements SyncStep {
 	@Value("${diagnosticDocument.push.maxBatchBytes:20000000}")
 	private long maxBatchBytes;
 
+	// a single file above this cannot go through the proxies (50 MB a request) and is reported, not sent
+	@Value("${diagnosticDocument.push.maxDocumentBytes:40000000}")
+	private long maxDocumentBytes;
+
 	@Autowired
 	private DiagnosticDocumentRepository diagnosticDocumentRepository;
 
@@ -111,21 +115,22 @@ public class DocumentUploadStep implements SyncStep {
 
 	@Override
 	public void plan(SyncContext ctx) {
-		int waiting;
 		try {
-			waiting = diagnosticDocumentRepository.countPendingDocuments(includeUnreadable(ctx));
+			int waiting = diagnosticDocumentRepository.countPendingDocuments(includeUnreadable(ctx));
+			ctx.setPlan(name(), ctx.addItem(name(), null, SECTION_NAME, null, null, waiting));
 		} catch (Exception e) {
-			// a database without the documents table has no documents to send
-			logger.warn("Documents not counted: {}", e.getMessage());
-			waiting = 0;
+			// not counted is not the same as nothing waiting: the section is shown as failed, and the documents
+			// are tried on the next run
+			logger.error("Documents could not be counted: {}", e.getMessage());
+			SyncRun.Item item = ctx.addItem(name(), null, SECTION_NAME, null, null, 0);
+			ctx.finished(item, SyncRun.ItemStatus.FAILED, "Documents could not be read: " + e.getMessage());
 		}
-		ctx.setPlan(name(), ctx.addItem(name(), null, SECTION_NAME, null, null, waiting));
 	}
 
 	@Override
 	public void run(SyncContext ctx) throws SyncInterruptedException, SyncCancelledException {
 		SyncRun.Item item = (SyncRun.Item) ctx.getPlan(name());
-		if (item == null || item.getTotal() == 0)
+		if (item == null || item.getTotal() == 0 || item.getStatus() == SyncRun.ItemStatus.FAILED)
 			return;
 		ctx.started(item);
 		List<Map<String, Object>> pending = diagnosticDocumentRepository
@@ -137,17 +142,26 @@ public class DocumentUploadStep implements SyncStep {
 
 		String stopReason = null;
 		int next = 0;
-		while (next < pending.size() && stopReason == null) {
+		Map<String, Object> carried = null;
+		while ((next < pending.size() || carried != null) && stopReason == null) {
 			ctx.checkCancelled();
 			List<Map<String, Object>> payload = new ArrayList<>();
 			long bytes = 0;
-			while (next < pending.size() && payload.size() < Math.max(1, batchSize)
-					&& (payload.isEmpty() || bytes < maxBatchBytes)) {
-				Map<String, Object> row = pending.get(next++);
-				Map<String, Object> document = read(ctx, item, row);
+			if (carried != null) {
+				payload.add(carried);
+				bytes = size(carried);
+				carried = null;
+			}
+			while (next < pending.size() && payload.size() < Math.max(1, batchSize)) {
+				Map<String, Object> document = read(ctx, item, pending.get(next++));
 				if (document == null)
 					continue;
-				bytes += ((String) document.get("fileContentBase64")).length();
+				if (!payload.isEmpty() && bytes + size(document) > maxBatchBytes) {
+					// it does not fit in this request: it opens the next one
+					carried = document;
+					break;
+				}
+				bytes += size(document);
 				payload.add(document);
 			}
 			if (!payload.isEmpty())
@@ -162,6 +176,10 @@ public class DocumentUploadStep implements SyncStep {
 				item.getTotal());
 	}
 
+	private static long size(Map<String, Object> document) {
+		return ((String) document.get("fileContentBase64")).length();
+	}
+
 	/** Reads and decrypts one document. Returns null, with the row marked, when its file cannot be used. */
 	private Map<String, Object> read(SyncContext ctx, SyncRun.Item item, Map<String, Object> row) {
 		Long id = asLong(row.get("id"));
@@ -169,6 +187,9 @@ public class DocumentUploadStep implements SyncStep {
 		String content;
 		try {
 			Path filePath = Paths.get(storageRoot, storedPath);
+			if (Files.size(filePath) > maxDocumentBytes)
+				throw new IllegalStateException("the file is larger than " + (maxDocumentBytes / 1_000_000)
+						+ " MB and cannot be sent in one request");
 			content = cryptoUtil.decrypt(new String(Files.readAllBytes(filePath), StandardCharsets.UTF_8));
 			if (content == null)
 				throw new IllegalStateException("decrypt failed");
@@ -219,8 +240,11 @@ public class DocumentUploadStep implements SyncStep {
 				throw new SyncInterruptedException("The central server sent an answer that could not be read");
 			// central wraps every answer as {"data": [...], "statusCode": 200, ...}; the acks are under "data"
 			JsonObject envelope = parsed.getAsJsonObject();
-			if (!envelope.has("statusCode") || envelope.get("statusCode").getAsInt() != 200
-					|| !envelope.has("data") || !envelope.get("data").isJsonArray()) {
+			boolean succeeded = envelope.has("statusCode") && envelope.get("statusCode").getAsInt() == 200;
+			if (succeeded && (!envelope.has("data") || !envelope.get("data").isJsonArray()))
+				// central says it worked but sent no list of results: that is not an answer about the documents
+				throw new SyncInterruptedException("The central server sent an answer that could not be read");
+			if (!succeeded) {
 				batchError = envelope.has("errorMessage") && !envelope.get("errorMessage").isJsonNull()
 						? envelope.get("errorMessage").getAsString()
 						: "The central server reported a failure";
@@ -230,7 +254,7 @@ public class DocumentUploadStep implements SyncStep {
 				}.getType();
 				acks = new Gson().fromJson(envelope.get("data"), ackListType);
 			}
-		} catch (com.google.gson.JsonParseException e) {
+		} catch (com.google.gson.JsonParseException | IllegalStateException | UnsupportedOperationException e) {
 			throw new SyncInterruptedException("The central server sent an answer that could not be read");
 		}
 
@@ -244,12 +268,16 @@ public class DocumentUploadStep implements SyncStep {
 			Long id = ack.get("documentId") instanceof Number ? asLong(ack.get("documentId")) : null;
 			if (id == null || waiting.remove(id) == null)
 				continue;
-			if ("SUCCESS".equalsIgnoreCase((String) ack.get("status"))) {
-				diagnosticDocumentRepository.markPushedToCentral(id, (String) ack.get("s3Path"));
+			Object location = ack.get("s3Path");
+			boolean stored = "SUCCESS".equalsIgnoreCase(String.valueOf(ack.get("status")));
+			if (stored && location instanceof String && !((String) location).isBlank()) {
+				diagnosticDocumentRepository.markPushedToCentral(id, (String) location);
 				accepted++;
 			} else {
-				String reason = ack.get("error") != null ? (String) ack.get("error")
-						: "The central server did not accept the document";
+				// stored without a location is no use: the document could never be found again
+				String reason = stored ? "The central server did not say where it stored the document"
+						: ack.get("error") != null ? String.valueOf(ack.get("error"))
+								: "The central server did not accept the document";
 				logger.warn("Central did not accept document {}: {}", id, reason);
 				diagnosticDocumentRepository.markPushFailed(id, reason);
 				rejected++;

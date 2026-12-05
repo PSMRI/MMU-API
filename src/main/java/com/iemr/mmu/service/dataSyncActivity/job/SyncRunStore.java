@@ -231,11 +231,11 @@ public class SyncRunStore {
 		}
 		if (runs.isEmpty())
 			return new ArrayList<>();
-		StringBuilder in = new StringBuilder();
-		for (Long id : runs.keySet())
-			in.append(in.length() == 0 ? "" : ",").append(id);
-		for (Map<String, Object> i : jdbc().queryForList(
-				"SELECT * FROM db_iemr.t_sync_run_item WHERE SyncRunID IN (" + in + ") ORDER BY SyncRunID, SeqNo")) {
+		StringBuilder items = new StringBuilder("SELECT * FROM db_iemr.t_sync_run_item WHERE SyncRunID IN (");
+		for (int n = 0; n < runs.size(); n++)
+			items.append(n == 0 ? "?" : ",?");
+		items.append(") ORDER BY SyncRunID, SeqNo");
+		for (Map<String, Object> i : jdbc().queryForList(items.toString(), runs.keySet().toArray())) {
 			SyncRun run = runs.get(((Number) i.get("SyncRunID")).longValue());
 			if (run == null)
 				continue;

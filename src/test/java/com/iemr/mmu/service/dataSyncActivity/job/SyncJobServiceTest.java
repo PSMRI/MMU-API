@@ -45,6 +45,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import com.iemr.mmu.data.syncActivity_syncLayer.TempVan;
+import com.iemr.mmu.repo.syncActivity_syncLayer.TempVanRepo;
 import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.benid.CentralAuthService;
 
@@ -56,6 +58,7 @@ class SyncJobServiceTest {
 	private DocumentUploadStep documents;
 	private SyncRunStore store;
 	private PendingCounter pending;
+	private TempVanRepo vans;
 	private BenIdAutoTopUpService benId;
 
 	@BeforeEach
@@ -75,6 +78,8 @@ class SyncJobServiceTest {
 		ReflectionTestUtils.setField(service, "centralAuthService", centralAuth);
 		ReflectionTestUtils.setField(service, "pendingCounter", pending);
 		ReflectionTestUtils.setField(service, "recordUploadStep", records);
+		vans = mock(TempVanRepo.class);
+		ReflectionTestUtils.setField(service, "tempVanRepo", vans);
 		ReflectionTestUtils.setField(service, "documentUploadStep", documents);
 		benId = mock(BenIdAutoTopUpService.class);
 		ReflectionTestUtils.setField(service, "benIdAutoTopUpService", benId);
@@ -262,6 +267,52 @@ class SyncJobServiceTest {
 		verify(documents, never()).run(any());
 		// the BenID top-up belongs to the upload
 		verify(benId, never()).triggerNow();
+	}
+
+	@Test
+	void aCallerThatNamesNoVanGetsTheOneVanOfThisServer() throws Exception {
+		TempVan van = new TempVan();
+		van.setVanID(77);
+		when(vans.getVanID()).thenReturn(new java.util.ArrayList<>(java.util.List.of(van)));
+		doAnswer(inv -> {
+			assertEquals(77, ((SyncContext) inv.getArgument(0)).getVanID());
+			return null;
+		}).when(records).run(any());
+
+		SyncRun run = service.startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.MANUAL, null, null, "SERVER-KEY");
+
+		assertEquals(SyncRun.Outcome.SUCCESS, run.getOutcome());
+	}
+
+	@Test
+	void withoutAVanARunDoesNotStart() {
+		assertThrows(IllegalArgumentException.class,
+				() -> service.start(SyncRun.Scope.UPLOAD, SyncRun.Trigger.MANUAL, "nurse", null, "SERVER-KEY"));
+	}
+
+	@Test
+	void aDownloadFromCentralIsNotStoppedPartWay() throws Exception {
+		CentralDownloadSteps downloads = mock(CentralDownloadSteps.class);
+		SyncStep masters = mock(SyncStep.class);
+		when(masters.name()).thenReturn(SyncRun.STEP_MASTERS);
+		when(downloads.forScope(SyncRun.Scope.MASTERS)).thenReturn(masters);
+		ReflectionTestUtils.setField(service, "centralDownloadSteps", downloads);
+		CountDownLatch inStep = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		doAnswer(inv -> {
+			inStep.countDown();
+			release.await(5, TimeUnit.SECONDS);
+			return null;
+		}).when(masters).run(any());
+
+		SyncRun run = service.start(SyncRun.Scope.MASTERS, SyncRun.Trigger.MANUAL, "nurse", 12, "SERVER-KEY");
+		assertTrue(inStep.await(5, TimeUnit.SECONDS));
+
+		assertFalse(service.cancel());
+		release.countDown();
+		for (int i = 0; i < 500 && run.isRunning(); i++)
+			Thread.sleep(10);
+		assertEquals(SyncRun.Outcome.SUCCESS, run.getOutcome());
 	}
 
 	@Test

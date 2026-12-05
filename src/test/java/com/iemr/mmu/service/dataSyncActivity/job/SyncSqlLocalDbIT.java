@@ -91,22 +91,20 @@ class SyncSqlLocalDbIT {
 				if (lastMod != null)
 					withLastMod++;
 				List<Map<String, Object>> page = repo.getUploadPage(schema, table,
-						String.valueOf(t.get("VanColumnName")), key, null, 5, lastMod,
-						lastMod == null ? null : repo.databaseNow());
+						String.valueOf(t.get("VanColumnName")), key, null, 5, lastMod);
 				if (waiting > 0 && page.isEmpty())
 					problems.add(table + ": " + waiting + " waiting but the page is empty");
-				for (Map<String, Object> row : page) {
+				if (!page.isEmpty()) {
+					Map<String, Object> row = page.get(0);
 					if (!row.containsKey(key))
 						problems.add(table + ": page rows have no key column " + key);
 					if (lastMod != null && !row.containsKey(DataSyncRepository.LAST_MOD_ALIAS))
 						problems.add(table + ": page rows have no last-modified marker");
-					break;
 				}
 				if (page.size() == 5) {
 					Object after = page.get(4).get(key);
 					List<Map<String, Object>> next = repo.getUploadPage(schema, table,
-							String.valueOf(t.get("VanColumnName")), key, after, 5, lastMod,
-							lastMod == null ? null : repo.databaseNow());
+							String.valueOf(t.get("VanColumnName")), key, after, 5, lastMod);
 					if (!next.isEmpty() && String.valueOf(next.get(0).get(key)).equals(String.valueOf(after)))
 						problems.add(table + ": the second page repeats the last row of the first");
 				}
@@ -160,8 +158,7 @@ class SyncSqlLocalDbIT {
 		// the row was last modified in an earlier second, so the page read does not leave it out
 		Thread.sleep(1100);
 		Object afterKey = Long.parseLong(r[3]) - 1;
-		List<Map<String, Object>> page = repo.getUploadPage(r[0], r[1], r[5], r[2], afterKey, 1, r[4],
-				repo.databaseNow());
+		List<Map<String, Object>> page = repo.getUploadPage(r[0], r[1], r[5], r[2], afterKey, 1, r[4]);
 		assertEquals(1, page.size(), "the row waiting for upload is on the page");
 		assertEquals(r[3], String.valueOf(page.get(0).get(r[2])));
 		return page.get(0);

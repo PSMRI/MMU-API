@@ -137,21 +137,20 @@ public class DataSyncRepository {
 		return " WHERE processed != 'P' AND vanID is not null ";
 	}
 
-	public List<Map<String, Object>> getDataForGivenSchemaAndTable(String schema, String table, String columnNames)
-			throws Exception {
-		jdbcTemplate = getJdbcTemplate();
-		skipRowsDeletedBeforeUpload(schema, table);
-		String baseQuery = " SELECT " + columnNames + " FROM " + schema + "." + table + uploadFilter(table);
-		return jdbcTemplate.queryForList(baseQuery);
-	}
-
 	/** Rows of the table waiting to be uploaded (rows central rejected earlier are waiting too). */
 	public int countPendingUpload(String schema, String table) {
 		skipRowsDeletedBeforeUpload(schema, table);
-		Integer count = getJdbcTemplate().queryForObject("SELECT COUNT(*) FROM "
-				+ SqlIdentifierValidator.validatedSchemaName(schema) + "."
-				+ SqlIdentifierValidator.validatedTableName(table) + uploadFilter(table), Integer.class);
+		Integer count = getJdbcTemplate().queryForObject(countPendingQuery(schema, table).toString(), Integer.class);
 		return count == null ? 0 : count;
+	}
+
+	/**
+	 * Schema, table and column names cannot be bound as query parameters, so each of them is validated before it
+	 * goes into the query.
+	 */
+	private static StringBuilder countPendingQuery(String schema, String table) {
+		return new StringBuilder("SELECT COUNT(*) FROM ").append(SqlIdentifierValidator.validatedSchemaName(schema))
+				.append(".").append(SqlIdentifierValidator.validatedTableName(table)).append(uploadFilter(table));
 	}
 
 	/**
@@ -172,30 +171,24 @@ public class DataSyncRepository {
 	 * on, so sending it would create a new copy on every run. It is left out of the upload and reported.
 	 */
 	public int countPendingWithoutKey(String schema, String table, String keyColumn) {
-		Integer count = getJdbcTemplate().queryForObject("SELECT COUNT(*) FROM "
-				+ SqlIdentifierValidator.validatedSchemaName(schema) + "."
-				+ SqlIdentifierValidator.validatedTableName(table) + uploadFilter(table) + " AND "
-				+ SqlIdentifierValidator.validatedColumnName(keyColumn) + " IS NULL", Integer.class);
+		StringBuilder query = countPendingQuery(schema, table).append(" AND ")
+				.append(SqlIdentifierValidator.validatedColumnName(keyColumn)).append(" IS NULL");
+		Integer count = getJdbcTemplate().queryForObject(query.toString(), Integer.class);
 		return count == null ? 0 : count;
-	}
-
-	/** The database clock, to the second. */
-	public String databaseNow() {
-		return getJdbcTemplate().queryForObject("SELECT DATE_FORMAT(NOW(), " + LAST_MOD_FORMAT + ")", String.class);
 	}
 
 	/**
 	 * One page of rows waiting to be uploaded, in key order.
 	 *
 	 * With a lastModColumn each row also carries its last-modified time as LAST_MOD_ALIAS, and a row changed in
-	 * the second the page is read (readAt) is left for the next page read: a second change in that same second
-	 * would not move its last-modified time, and markUploaded could not tell that the row was edited after it
-	 * was read.
+	 * the second this statement starts is left for a later read: a second change in that same second would not
+	 * move its last-modified time, and markUploaded could not tell that the row was edited after it was read.
+	 * The comparison uses NOW() of the page statement itself, which sees the rows as they were when it started.
 	 *
 	 * @param afterKey null for the first page, then the key of the last row of the page before
 	 */
 	public List<Map<String, Object>> getUploadPage(String schema, String table, String columnNames, String keyColumn,
-			Object afterKey, int limit, String lastModColumn, String readAt) {
+			Object afterKey, int limit, String lastModColumn) {
 		String key = SqlIdentifierValidator.validatedColumnName(keyColumn);
 		StringBuilder query = new StringBuilder(" SELECT ").append(columnNames);
 		List<Object> params = new ArrayList<>();
@@ -206,12 +199,11 @@ public class DataSyncRepository {
 			query.append(", ").append(lastMod).append(" AS ").append(LAST_MOD_ALIAS);
 		}
 		// a row without its key cannot be paged or marked, see countPendingWithoutKey
-		query.append(" FROM ").append(schema).append(".").append(table).append(uploadFilter(table)).append(" AND ")
+		query.append(" FROM ").append(SqlIdentifierValidator.validatedSchemaName(schema)).append(".")
+				.append(SqlIdentifierValidator.validatedTableName(table)).append(uploadFilter(table)).append(" AND ")
 				.append(key).append(" IS NOT NULL ");
-		if (lastMod != null && readAt != null) {
-			query.append(" AND ").append(lastMod).append(" <> ? ");
-			params.add(readAt);
-		}
+		if (lastMod != null)
+			query.append(" AND ").append(lastMod).append(" <> DATE_FORMAT(NOW(), ").append(LAST_MOD_FORMAT).append(") ");
 		if (afterKey != null) {
 			query.append(" AND ").append(key).append(" > ? ");
 			params.add(afterKey);
@@ -236,7 +228,8 @@ public class DataSyncRepository {
 		List<Object> params = new ArrayList<>();
 		params.add(new Timestamp(System.currentTimeMillis()));
 		params.add(user);
-		StringBuilder query = new StringBuilder("UPDATE ").append(schema).append(".").append(table).append(
+		StringBuilder query = new StringBuilder("UPDATE ").append(SqlIdentifierValidator.validatedSchemaName(schema))
+				.append(".").append(SqlIdentifierValidator.validatedTableName(table)).append(
 				" SET processed = 'P', SyncedDate = ?, Syncedby = ? , SyncFailureReason = 'null' WHERE ").append(key)
 				.append(" IN (").append(placeholders(keys.size())).append(")");
 		params.addAll(keys);

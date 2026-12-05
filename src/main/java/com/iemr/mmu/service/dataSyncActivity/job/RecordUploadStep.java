@@ -24,8 +24,10 @@ package com.iemr.mmu.service.dataSyncActivity.job;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -62,6 +64,7 @@ public class RecordUploadStep implements SyncStep {
 	private final Logger logger = LoggerFactory.getLogger(this.getClass().getSimpleName());
 
 	static final String BEN_ID_MAPPING_TABLE = "m_beneficiaryregidmapping";
+	static final String DOCUMENT_TABLE = "tb_diagnostic_document";
 	static final String NO_RESULT_FROM_CENTRAL = "The central server did not report a result for these records";
 
 	@Value("${dataSyncUploadUrl}")
@@ -177,10 +180,30 @@ public class RecordUploadStep implements SyncStep {
 			return;
 		Integer facilityID = masterVanRepo.getFacilityID(ctx.getVanID());
 		for (UploadTable ut : tables) {
-			if (ut.readError != null || ut.item.getTotal() == 0)
+			if (ut.readError != null)
+				continue;
+			if (ut.item.getTotal() == 0 && !recountAfterDocuments(ctx, ut))
 				continue;
 			ctx.checkCancelled();
 			uploadTable(ctx, ut, facilityID);
+		}
+	}
+
+	/**
+	 * The document step, which runs before this one, writes a stored document's location on its row and sets the
+	 * row to waiting. The plan counted that table before the documents went up, so it is counted again here.
+	 */
+	private boolean recountAfterDocuments(SyncContext ctx, UploadTable ut) {
+		if (!DOCUMENT_TABLE.equalsIgnoreCase(ut.getTableName()))
+			return false;
+		try {
+			int waiting = dataSyncRepository.countPendingUpload(ut.getSchemaName(), ut.getTableName());
+			if (waiting > 0)
+				ctx.report(ut.item, waiting, 0, 0);
+			return waiting > 0;
+		} catch (Exception e) {
+			logger.warn("{}: not counted again after the document upload: {}", ut.getTableName(), e.getMessage());
+			return false;
 		}
 	}
 
@@ -190,21 +213,23 @@ public class RecordUploadStep implements SyncStep {
 		String table = ut.getTableName();
 		String keyColumn = ut.table.getVanAutoIncColumnName();
 		ctx.started(ut.item);
-		String lastModColumn = null;
+		String lastModColumn;
 		try {
 			lastModColumn = dataSyncRepository.autoLastModColumn(schema, table);
 		} catch (Exception e) {
-			logger.warn("{}.{}: last-modified column not resolved, rows are marked without the edit check: {}",
-					schema, table, e.getMessage());
+			// without knowing the column, a row edited during the upload could be marked as uploaded
+			logger.error("Upload of table {}.{} skipped, its columns could not be read: {}", schema, table,
+					e.getMessage());
+			ctx.finished(ut.item, SyncRun.ItemStatus.FAILED, "Table could not be read: " + e.getMessage());
+			return;
 		}
 		Object afterKey = null;
 		String stopReason = null;
 		while (stopReason == null) {
 			List<Map<String, Object>> page;
 			try {
-				String readAt = lastModColumn == null ? null : dataSyncRepository.databaseNow();
 				page = dataSyncRepository.getUploadPage(schema, table, ut.vanColumns, keyColumn, afterKey, pageSize,
-						lastModColumn, readAt);
+						lastModColumn);
 			} catch (Exception e) {
 				logger.error("Upload of table {}.{} stopped, rows could not be read: {}", schema, table,
 						e.getMessage());
@@ -213,6 +238,14 @@ public class RecordUploadStep implements SyncStep {
 			}
 			if (page == null || page.isEmpty())
 				break;
+			if (page.get(0).get(keyColumn) == null) {
+				// the page leaves out rows with an empty key, so a row without one means the column list does not
+				// read the key column; nothing can be matched or marked
+				logger.error("Upload of table {}.{} stopped: its column list does not include the key {}", schema,
+						table, keyColumn);
+				stopReason = "The upload column list of this table does not include its key " + keyColumn;
+				break;
+			}
 			for (int from = 0; from < page.size() && stopReason == null; from += batchSize) {
 				ctx.checkCancelled();
 				List<Map<String, Object>> batch = page.subList(from, Math.min(from + batchSize, page.size()));
@@ -292,15 +325,23 @@ public class RecordUploadStep implements SyncStep {
 				stopReason = reason;
 			} else if (data != null && data.has("records")) {
 				JSONArray records = data.getJSONArray("records");
+				Set<String> unanswered = new LinkedHashSet<>(keys);
 				for (int i = 0; i < records.length(); i++) {
 					JSONObject record = records.getJSONObject(i);
 					String key = record.getString("vanSerialNo");
+					// an answer about a row that was not in this batch changes nothing here
+					if (!unanswered.remove(key))
+						continue;
 					if (record.getBoolean("success"))
 						accepted.add(key);
 					else
 						refused.computeIfAbsent(record.optString("reason", "Unknown error"), r -> new ArrayList<>())
 								.add(key);
 				}
+				if (!unanswered.isEmpty())
+					// those rows stay as they are and go again; the table is not reported as done
+					stopReason = "The central server did not answer for " + unanswered.size() + " of "
+							+ keys.size() + " records";
 			} else if (data != null && BEN_ID_MAPPING_TABLE.equalsIgnoreCase(table)) {
 				String answer = data.optString("response", "");
 				if (answer.toLowerCase().contains("success"))

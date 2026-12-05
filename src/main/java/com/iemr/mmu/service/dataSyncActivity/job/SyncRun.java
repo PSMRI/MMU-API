@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -90,8 +91,8 @@ public class SyncRun {
 		private final String tableName;
 		private volatile ItemStatus status = ItemStatus.PENDING;
 		private volatile int total;
-		private volatile int accepted;
-		private volatile int rejected;
+		private final AtomicInteger accepted = new AtomicInteger();
+		private final AtomicInteger rejected = new AtomicInteger();
 		private volatile String firstReason;
 		private volatile long startedAt;
 		private volatile long finishedAt;
@@ -156,16 +157,16 @@ public class SyncRun {
 		}
 
 		public int getAccepted() {
-			return accepted;
+			return accepted.get();
 		}
 
 		public int getRejected() {
-			return rejected;
+			return rejected.get();
 		}
 
 		/** Rows handled so far, accepted or not. */
 		public int getDone() {
-			return accepted + rejected;
+			return accepted.get() + rejected.get();
 		}
 
 		public String getFirstReason() {
@@ -190,19 +191,18 @@ public class SyncRun {
 
 		/** Only the worker thread of the run calls this. */
 		public void add(int acceptedRows, int rejectedRows, String reason) {
-			accepted += acceptedRows;
-			rejected += rejectedRows;
+			int done = accepted.addAndGet(acceptedRows) + rejected.addAndGet(rejectedRows);
 			// more rows can be waiting than were counted when the run was planned
-			if (accepted + rejected > total)
-				total = accepted + rejected;
+			if (done > total)
+				total = done;
 			setReasonIfFirst(reason);
 		}
 
 		/** For work that reports running totals instead of batches. Only the worker thread of the run calls this. */
 		public void set(int totalRows, int acceptedRows, int rejectedRows) {
 			total = totalRows;
-			accepted = acceptedRows;
-			rejected = rejectedRows;
+			accepted.set(acceptedRows);
+			rejected.set(rejectedRows);
 		}
 
 		public void setReasonIfFirst(String reason) {
@@ -217,8 +217,8 @@ public class SyncRun {
 			o.put("status", status.name());
 			o.put("total", total);
 			o.put("done", getDone());
-			o.put("accepted", accepted);
-			o.put("rejected", rejected);
+			o.put("accepted", accepted.get());
+			o.put("rejected", rejected.get());
 			o.put("firstReason", firstReason == null ? JSONObject.NULL : firstReason);
 			return o;
 		}

@@ -76,6 +76,7 @@ class DocumentUploadStepTest {
 		ReflectionTestUtils.setField(step, "diagnosticDocumentUploadUrl", URL);
 		ReflectionTestUtils.setField(step, "batchSize", 10);
 		ReflectionTestUtils.setField(step, "maxBatchBytes", 20_000_000L);
+		ReflectionTestUtils.setField(step, "maxDocumentBytes", 40_000_000L);
 		ReflectionTestUtils.setField(step, "diagnosticDocumentRepository", repo);
 		ReflectionTestUtils.setField(step, "cryptoUtil", crypto);
 		ReflectionTestUtils.setField(step, "centralHttp", http);
@@ -211,12 +212,12 @@ class DocumentUploadStepTest {
 	void aRequestIsClosedWhenItsDocumentsReachTheSizeLimit() throws Exception {
 		ReflectionTestUtils.setField(step, "maxBatchBytes", 10L);
 		waiting(true, List.of(document(1, true), document(2, true), document(3, true)));
-		// each file is 8 characters: the second one takes a request over 10, the third starts a new request
-		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn(acks("1:ok", "2:ok"), acks("3:ok"));
+		// each file is 8 characters: a second one would take a request over 10, so every file goes alone
+		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn(acks("1:ok"), acks("2:ok"), acks("3:ok"));
 
 		planAndRun();
 
-		verify(http, times(2)).post(eq(URL), anyString(), eq(ctx));
+		verify(http, times(3)).post(eq(URL), anyString(), eq(ctx));
 		assertEquals(3, item().getAccepted());
 	}
 
@@ -254,6 +255,63 @@ class DocumentUploadStepTest {
 		planAndRun();
 
 		verify(repo).markPushFailed(2L, "No acknowledgement received from the central server");
+	}
+
+	@Test
+	void aDocumentThatWouldTakeARequestOverTheLimitOpensTheNextRequest() throws Exception {
+		ReflectionTestUtils.setField(step, "maxBatchBytes", 20L);
+		waiting(true, List.of(document(1, true), document(2, true), document(3, true)));
+		// each file is 8 characters: two fit under 20, the third does not
+		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn(acks("1:ok", "2:ok"), acks("3:ok"));
+
+		planAndRun();
+
+		verify(http, times(2)).post(eq(URL), anyString(), eq(ctx));
+		assertEquals(3, item().getAccepted());
+	}
+
+	@Test
+	void aFileTooLargeForOneRequestIsReportedAndNotSent() throws Exception {
+		ReflectionTestUtils.setField(step, "maxDocumentBytes", 4L);
+		waiting(true, List.of(document(1, true)));
+
+		planAndRun();
+
+		verify(http, never()).post(anyString(), anyString(), any());
+		verify(repo).markPushFailed(eq(1L), startsWith(DiagnosticDocumentRepository.UNREADABLE_REASON));
+	}
+
+	@Test
+	void aSuccessAnswerWithoutAListOfResultsInterruptsTheRunAndMarksNothing() throws Exception {
+		waiting(true, List.of(document(1, true)));
+		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn("{\"statusCode\":200,\"data\":{}}");
+
+		step.plan(ctx);
+		assertThrows(SyncInterruptedException.class, () -> step.run(ctx));
+
+		verify(repo, never()).markPushFailed(anyLong(), anyString());
+	}
+
+	@Test
+	void aDocumentStoredWithoutALocationIsNotMarkedAsSent() throws Exception {
+		waiting(true, List.of(document(1, true)));
+		when(http.post(eq(URL), anyString(), eq(ctx)))
+				.thenReturn("{\"statusCode\":200,\"data\":[{\"documentId\":1,\"status\":\"SUCCESS\"}]}");
+
+		planAndRun();
+
+		verify(repo, never()).markPushedToCentral(anyLong(), any());
+		verify(repo).markPushFailed(1L, "The central server did not say where it stored the document");
+	}
+
+	@Test
+	void documentsThatCannotBeCountedAreReportedAsFailedNotAsNothingToSend() throws Exception {
+		when(repo.countPendingDocuments(true)).thenThrow(new RuntimeException("lock wait timeout"));
+
+		planAndRun();
+
+		assertEquals(SyncRun.ItemStatus.FAILED, item().getStatus());
+		verify(repo, never()).findPendingDocuments(true);
 	}
 
 	@Test

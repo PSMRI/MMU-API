@@ -123,9 +123,8 @@ class RecordUploadStepTest {
 	private void waiting(String name, List<Map<String, Object>> rows) throws Exception {
 		when(repo.countPendingUpload("db_iemr", name)).thenReturn(rows.size());
 		when(repo.autoLastModColumn("db_iemr", name)).thenReturn("LastModDate");
-		when(repo.databaseNow()).thenReturn("2026-12-05 09:00:00");
 		when(repo.getUploadPage(eq("db_iemr"), eq(name), anyString(), eq("VisitID"), isNull(), anyInt(),
-				eq("LastModDate"), anyString())).thenReturn(rows);
+				eq("LastModDate"))).thenReturn(rows);
 	}
 
 	private static String records(String... keyAndResult) {
@@ -254,9 +253,9 @@ class RecordUploadStepTest {
 	void aTableIsReadPageByPageInKeyOrder() throws Exception {
 		tables("t_visit");
 		when(repo.countPendingUpload("db_iemr", "t_visit")).thenReturn(6);
-		when(repo.getUploadPage(eq("db_iemr"), eq("t_visit"), anyString(), eq("VisitID"), isNull(), eq(4), isNull(),
+		when(repo.getUploadPage(eq("db_iemr"), eq("t_visit"), anyString(), eq("VisitID"), isNull(), eq(4),
 				isNull())).thenReturn(rows(1, 4));
-		when(repo.getUploadPage(eq("db_iemr"), eq("t_visit"), anyString(), eq("VisitID"), eq(4), eq(4), isNull(),
+		when(repo.getUploadPage(eq("db_iemr"), eq("t_visit"), anyString(), eq("VisitID"), eq(4), eq(4),
 				isNull())).thenReturn(rows(5, 6));
 		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn(records("1:ok", "2:ok"), records("3:ok", "4:ok"),
 				records("5:ok", "6:ok"));
@@ -288,6 +287,78 @@ class RecordUploadStepTest {
 	}
 
 	@Test
+	void anAnswerThatLeavesOutASentRecordDoesNotReportTheTableAsDone() throws Exception {
+		tables("t_visit");
+		waiting("t_visit", rows(1, 2));
+		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn(records("1:ok"));
+
+		planAndRun();
+
+		verify(repo).markUploaded(eq("db_iemr"), eq("t_visit"), eq("VisitID"), eq(List.of("1")), any(), anyString(),
+				anyString());
+		SyncRun.Item item = item("t_visit");
+		assertEquals(SyncRun.ItemStatus.PARTIAL, item.getStatus());
+		assertEquals("The central server did not answer for 1 of 2 records", item.getFirstReason());
+	}
+
+	@Test
+	void anAnswerAboutARowThatWasNotSentChangesNothing() throws Exception {
+		tables("t_visit");
+		waiting("t_visit", rows(1, 2));
+		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn(records("1:ok", "2:ok", "18:ok", "19:bad"));
+
+		planAndRun();
+
+		verify(repo).markUploaded(eq("db_iemr"), eq("t_visit"), eq("VisitID"), eq(List.of("1", "2")), any(),
+				anyString(), anyString());
+		verify(repo, never()).updateProcessedFlagInVan(anyString(), anyString(), anyList(), anyString(), anyString(),
+				anyString(), anyString());
+		assertEquals(SyncRun.ItemStatus.DONE, item("t_visit").getStatus());
+	}
+
+	@Test
+	void aTableWhoseColumnsCannotBeReadIsNotUploadedWithoutTheEditCheck() throws Exception {
+		tables("t_visit");
+		waiting("t_visit", rows(1, 2));
+		when(repo.autoLastModColumn("db_iemr", "t_visit")).thenThrow(new RuntimeException("lock wait timeout"));
+
+		planAndRun();
+
+		verify(http, never()).post(anyString(), anyString(), any());
+		assertEquals(SyncRun.ItemStatus.FAILED, item("t_visit").getStatus());
+	}
+
+	@Test
+	void aColumnListWithoutTheKeyStopsTheTableBeforeAnythingIsSent() throws Exception {
+		tables("t_visit");
+		List<Map<String, Object>> rows = rows(1, 2);
+		rows.forEach(r -> r.remove("VisitID"));
+		waiting("t_visit", rows);
+
+		planAndRun();
+
+		verify(http, never()).post(anyString(), anyString(), any());
+		assertEquals(SyncRun.ItemStatus.FAILED, item("t_visit").getStatus());
+		assertTrue(item("t_visit").getFirstReason().contains("does not include its key VisitID"));
+	}
+
+	@Test
+	void theDocumentTableIsCountedAgainBecauseTheDocumentStepSetsItsRowsToWaiting() throws Exception {
+		tables("tb_diagnostic_document");
+		// nothing waiting when the run was planned, one row after the documents went up
+		when(repo.countPendingUpload("db_iemr", "tb_diagnostic_document")).thenReturn(0, 1);
+		when(repo.autoLastModColumn("db_iemr", "tb_diagnostic_document")).thenReturn(null);
+		when(repo.getUploadPage(eq("db_iemr"), eq("tb_diagnostic_document"), anyString(), eq("VisitID"), isNull(),
+				anyInt(), isNull())).thenReturn(rows(1, 1));
+		when(http.post(eq(URL), anyString(), eq(ctx))).thenReturn(records("1:ok"));
+
+		planAndRun();
+
+		assertEquals(SyncRun.ItemStatus.DONE, item("tb_diagnostic_document").getStatus());
+		assertEquals(1, item("tb_diagnostic_document").getAccepted());
+	}
+
+	@Test
 	void aTableWithNothingWaitingIsSkippedAndNotRead() throws Exception {
 		tables("t_visit");
 		when(repo.countPendingUpload("db_iemr", "t_visit")).thenReturn(0);
@@ -296,7 +367,7 @@ class RecordUploadStepTest {
 
 		assertEquals(SyncRun.ItemStatus.SKIPPED, item("t_visit").getStatus());
 		verify(repo, never()).getUploadPage(anyString(), anyString(), anyString(), anyString(), any(), anyInt(),
-				any(), any());
+				any());
 	}
 
 	@Test
