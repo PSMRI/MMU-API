@@ -116,42 +116,130 @@ public class DataSyncRepository {
 	}
 
 	// ---------------------------- Upload repository
+	private static final Set<String> TABLES_UPLOADED_BY_FACILITY = Set.of("t_patientissue", "t_physicalstockentry",
+			"t_stockadjustment", "t_saitemmapping", "t_stocktransfer", "t_patientreturn", "t_facilityconsumption",
+			"t_indent", "t_indentorder", "t_indentissue", "t_itemstockentry", "t_itemstockexit");
+
+	/** Marker column added to an upload page; removed before the rows are sent. */
+	public static final String LAST_MOD_ALIAS = "__lastMod";
+
+	private static final String LAST_MOD_FORMAT = "'%Y-%m-%d %H:%i:%s'";
+
+	/**
+	 * Which rows of a table are waiting to be uploaded. The page read, the pending counts on the Data Sync
+	 * screen and the upload itself all use this one filter, so the numbers shown and the rows sent agree.
+	 */
+	static String uploadFilter(String table) {
+		if (table != null && table.equalsIgnoreCase("m_beneficiaryregidmapping"))
+			return " WHERE provisioned is true AND processed != 'P' AND vanID is not null ";
+		if (table != null && TABLES_UPLOADED_BY_FACILITY.contains(table.toLowerCase()))
+			return " WHERE processed != 'P' AND SyncFacilityID is not null  ";
+		return " WHERE processed != 'P' AND vanID is not null ";
+	}
+
 	public List<Map<String, Object>> getDataForGivenSchemaAndTable(String schema, String table, String columnNames)
 			throws Exception {
 		jdbcTemplate = getJdbcTemplate();
-		String baseQuery;
-		List<Map<String, Object>> resultSetList = new ArrayList<>();
 		skipRowsDeletedBeforeUpload(schema, table);
+		String baseQuery = " SELECT " + columnNames + " FROM " + schema + "." + table + uploadFilter(table);
+		return jdbcTemplate.queryForList(baseQuery);
+	}
 
-		if (table != null && table.equalsIgnoreCase("m_beneficiaryregidmapping")) {
-			baseQuery = " SELECT " + columnNames + " FROM " + schema + "." + table
-					+ " WHERE provisioned is true AND processed != 'P' AND vanID is not null ";
-		} else {
-			if (table != null && (table.equalsIgnoreCase("t_patientissue")
-					|| table.equalsIgnoreCase("t_physicalstockentry") || table.equalsIgnoreCase("t_stockadjustment")
-					|| table.equalsIgnoreCase("t_saitemmapping") || table.equalsIgnoreCase("t_stocktransfer")
-					|| table.equalsIgnoreCase("t_patientreturn") || table.equalsIgnoreCase("t_facilityconsumption")
-					|| table.equalsIgnoreCase("t_indent") || table.equalsIgnoreCase("t_indentorder")
-					|| table.equalsIgnoreCase("t_indentissue") || table.equalsIgnoreCase("t_itemstockentry")
-					|| table.equalsIgnoreCase("t_itemstockexit"))) {
+	/** Rows of the table waiting to be uploaded (rows central rejected earlier are waiting too). */
+	public int countPendingUpload(String schema, String table) {
+		skipRowsDeletedBeforeUpload(schema, table);
+		Integer count = getJdbcTemplate().queryForObject("SELECT COUNT(*) FROM "
+				+ SqlIdentifierValidator.validatedSchemaName(schema) + "."
+				+ SqlIdentifierValidator.validatedTableName(table) + uploadFilter(table), Integer.class);
+		return count == null ? 0 : count;
+	}
 
-				baseQuery = " SELECT " + columnNames + " FROM " + schema + "." + table
-						+ " WHERE processed != 'P' AND SyncFacilityID is not null  ";
+	/**
+	 * The table's last-modified column, when the database updates it by itself on every change
+	 * (ON UPDATE CURRENT_TIMESTAMP). Null when the table has no such column.
+	 */
+	public String autoLastModColumn(String schema, String table) {
+		List<String> found = getJdbcTemplate().queryForList(" SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+				+ " WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME IN ('LastModDate', 'last_mod_date') "
+				+ " AND LOWER(EXTRA) LIKE '%on update%' "
+				+ " ORDER BY FIELD(COLUMN_NAME, 'LastModDate', 'last_mod_date') ", String.class, schema, table);
+		return found.isEmpty() ? null : found.get(0);
+	}
 
-			} else {
-				baseQuery = " SELECT " + columnNames + " FROM " + schema + "." + table
-						+ " WHERE processed != 'P' AND vanID is not null ";
-			}
+	/** The database clock, to the second. */
+	public String databaseNow() {
+		return getJdbcTemplate().queryForObject("SELECT DATE_FORMAT(NOW(), " + LAST_MOD_FORMAT + ")", String.class);
+	}
 
+	/**
+	 * One page of rows waiting to be uploaded, in key order.
+	 *
+	 * With a lastModColumn each row also carries its last-modified time as LAST_MOD_ALIAS, and a row changed in
+	 * the second the page is read (readAt) is left for the next page read: a second change in that same second
+	 * would not move its last-modified time, and markUploaded could not tell that the row was edited after it
+	 * was read.
+	 *
+	 * @param afterKey null for the first page, then the key of the last row of the page before
+	 */
+	public List<Map<String, Object>> getUploadPage(String schema, String table, String columnNames, String keyColumn,
+			Object afterKey, int limit, String lastModColumn, String readAt) {
+		String key = SqlIdentifierValidator.validatedColumnName(keyColumn);
+		StringBuilder query = new StringBuilder(" SELECT ").append(columnNames);
+		List<Object> params = new ArrayList<>();
+		String lastMod = null;
+		if (lastModColumn != null) {
+			lastMod = "IFNULL(DATE_FORMAT(" + SqlIdentifierValidator.validatedColumnName(lastModColumn) + ", "
+					+ LAST_MOD_FORMAT + "), '')";
+			query.append(", ").append(lastMod).append(" AS ").append(LAST_MOD_ALIAS);
 		}
+		query.append(" FROM ").append(schema).append(".").append(table).append(uploadFilter(table));
+		if (lastMod != null && readAt != null) {
+			query.append(" AND ").append(lastMod).append(" <> ? ");
+			params.add(readAt);
+		}
+		if (afterKey != null) {
+			query.append(" AND ").append(key).append(" > ? ");
+			params.add(afterKey);
+		}
+		query.append(" ORDER BY ").append(key).append(" LIMIT ").append(Math.max(1, limit));
+		return getJdbcTemplate().queryForList(query.toString(), params.toArray());
+	}
 
-		logger.info("Select Query started:");
-		logger.info("Table Name: {}", table);
+	/**
+	 * Marks rows central accepted as uploaded. With a lastModColumn a row is marked only if its last-modified
+	 * time is still the one read with the row: a row edited while its batch was on the way keeps its flag and
+	 * goes up again with the edit.
+	 *
+	 * @param lastModByKey key value -> LAST_MOD_ALIAS value of the row, as read by getUploadPage
+	 * @return rows marked
+	 */
+	public int markUploaded(String schema, String table, String keyColumn, List<String> keys,
+			Map<String, String> lastModByKey, String lastModColumn, String user) {
+		if (keys == null || keys.isEmpty())
+			return 0;
+		String key = SqlIdentifierValidator.validatedColumnName(keyColumn);
+		List<Object> params = new ArrayList<>();
+		params.add(new Timestamp(System.currentTimeMillis()));
+		params.add(user);
+		StringBuilder query = new StringBuilder("UPDATE ").append(schema).append(".").append(table).append(
+				" SET processed = 'P', SyncedDate = ?, Syncedby = ? , SyncFailureReason = 'null' WHERE ").append(key)
+				.append(" IN (").append(placeholders(keys.size())).append(")");
+		params.addAll(keys);
+		if (lastModColumn != null) {
+			query.append(" AND CONCAT(").append(key).append(", '|', IFNULL(DATE_FORMAT(")
+					.append(SqlIdentifierValidator.validatedColumnName(lastModColumn)).append(", ")
+					.append(LAST_MOD_FORMAT).append("), '')) IN (").append(placeholders(keys.size())).append(")");
+			for (String k : keys)
+				params.add(k + "|" + (lastModByKey.get(k) == null ? "" : lastModByKey.get(k)));
+		}
+		return getJdbcTemplate().update(query.toString(), params.toArray());
+	}
 
-		logger.info("Select Query: {}", baseQuery);
-
-		resultSetList = jdbcTemplate.queryForList(baseQuery);
-		return resultSetList;
+	private static String placeholders(int n) {
+		StringBuilder sb = new StringBuilder();
+		for (int i = 0; i < n; i++)
+			sb.append(i == 0 ? "?" : ",?");
+		return sb.toString();
 	}
 
 	public int updateProcessedFlagInVan(String schemaName, String tableName, List<String> vanSerialNos,

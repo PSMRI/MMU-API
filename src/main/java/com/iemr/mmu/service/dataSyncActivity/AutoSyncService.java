@@ -28,6 +28,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.locks.ReentrantLock;
 
+import com.iemr.mmu.service.dataSyncActivity.job.SyncAlreadyRunningException;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncJobService;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncRun;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -69,7 +72,7 @@ public class AutoSyncService {
 	private CentralAuthService centralAuthService;
 
 	@Autowired
-	private UploadDataToServerImpl uploadDataToServerImpl;
+	private SyncJobService syncJobService;
 
 	@Autowired
 	private DownloadDataFromServerImpl downloadDataFromServerImpl;
@@ -148,8 +151,9 @@ public class AutoSyncService {
 			}
 			int vanID = centralAuthService.getVanID();
 			String user = centralAuthService.getConnectedUser();
-			String result = uploadDataToServerImpl.getDataToSyncToServer(vanID,
-					user != null && !user.isBlank() ? user : "auto-sync", key, null);
+			SyncRun run = syncJobService.startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.SCHEDULE, user, vanID,
+					null);
+			String result = run.getOutcome().name();
 			lastUploadAt = System.currentTimeMillis();
 			lastUploadResult = result;
 			lastError = null;
@@ -158,7 +162,7 @@ public class AutoSyncService {
 			benIdAutoTopUpService.triggerNow();
 			if (inventoryDownloadEnabled)
 				inventoryDownload(vanID, key);
-		} catch (UploadInProgressException e) {
+		} catch (SyncAlreadyRunningException e) {
 			// a manual upload is running; it uploads the same rows, so this round is simply skipped
 			logger.info("Upload already running (manual) - skipping the automatic one");
 		} catch (Exception e) {
@@ -222,7 +226,7 @@ public class AutoSyncService {
 		JSONObject s = new JSONObject();
 		s.put("enabled", centralAuthService.isEnabled());
 		s.put("uploadEnabled", uploadEnabled);
-		s.put("uploadInProgress", uploadDataToServerImpl.isUploadInProgress());
+		s.put("uploadInProgress", syncJobService.isRunning());
 		s.put("masterDownloadEnabled", masterDownloadEnabled);
 		s.put("lastUploadAt", lastUploadAt);
 		s.put("lastUploadResult", lastUploadResult == null ? JSONObject.NULL : lastUploadResult);

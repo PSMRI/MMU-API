@@ -1,5 +1,5 @@
 /*
-* AMRIT – Accessible Medical Records via Integrated Technology
+* AMRIT – Accessible Medical Records via Integrated Technologies
 * Integrated EHR (Electronic Health Records) Solution
 *
 * Copyright (C) "Piramal Swasthya Management and Research Institute"
@@ -19,19 +19,15 @@
 * You should have received a copy of the GNU General Public License
 * along with this program.  If not, see https://www.gnu.org/licenses/.
 */
-package com.iemr.mmu.service.dataSyncActivity;
+package com.iemr.mmu.service.dataSyncActivity.job;
 
-/**
- * Thrown when an upload is requested while another upload from this laptop is still running. Two uploads at the
- * same time read the same unprocessed rows and central inserts each of them twice.
- */
-public class UploadInProgressException extends Exception {
-
+/** A run was asked for but there is no central connection to run it with: a central login is needed first. */
+public class SyncNotConnectedException extends Exception {
 	private static final long serialVersionUID = 1L;
 
-	public static final String MESSAGE = "Data sync is already in progress. Please wait for it to finish.";
+	public static final String MESSAGE = "Not connected to the central server. Please log in to connect.";
 
-	public UploadInProgressException() {
+	public SyncNotConnectedException() {
 		super(MESSAGE);
 	}
 }

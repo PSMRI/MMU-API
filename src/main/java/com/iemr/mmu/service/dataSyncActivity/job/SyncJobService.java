@@ -1,0 +1,300 @@
+/*
+* AMRIT – Accessible Medical Records via Integrated Technologies
+* Integrated EHR (Electronic Health Records) Solution
+*
+* Copyright (C) "Piramal Swasthya Management and Research Institute"
+*
+* This file is part of AMRIT.
+*
+* This program is free software: you can redistribute it and/or modify
+* it under the terms of the GNU General Public License as published by
+* the Free Software Foundation, either version 3 of the License, or
+* (at your option) any later version.
+*
+* This program is distributed in the hope that it will be useful,
+* but WITHOUT ANY WARRANTY; without even the implied warranty of
+* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+* GNU General Public License for more details.
+*
+* You should have received a copy of the GNU General Public License
+* along with this program.  If not, see https://www.gnu.org/licenses/.
+*/
+package com.iemr.mmu.service.dataSyncActivity.job;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import com.iemr.mmu.service.benid.CentralAuthService;
+
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+
+/**
+ * Runs data sync as a background job. Every way of starting a sync (the Sync now button, the old upload
+ * endpoint, the automatic triggers) goes through {@link #start}, and only one run is active at a time: two
+ * uploads running together read the same rows and central stores each of them twice.
+ *
+ * A run plans all its steps first, so every section has a total, then runs them in order on this service's own
+ * thread. Progress is kept in memory for the status call and written to the run history as it happens.
+ */
+@Service
+public class SyncJobService {
+
+	private final Logger logger = LoggerFactory.getLogger(this.getClass().getSimpleName());
+
+	@Autowired
+	private SyncRunStore store;
+
+	@Autowired
+	private CentralAuthService centralAuthService;
+
+	@Autowired
+	private PendingCounter pendingCounter;
+
+	@Autowired
+	private RecordUploadStep recordUploadStep;
+
+	@Value("${sync.history.days:30}")
+	private int historyDays;
+
+	private volatile SyncRun activeRun;
+	private volatile SyncContext activeContext;
+	private volatile Future<?> activeFuture;
+	private volatile SyncRun lastRun;
+
+	// own thread: a long upload must not hold a request thread or the shared scheduler thread
+	private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+		Thread t = new Thread(r, "sync-job");
+		t.setDaemon(true);
+		return t;
+	});
+
+	@PostConstruct
+	public void init() {
+		store.closeStaleRuns();
+		store.trim(historyDays);
+	}
+
+	@PreDestroy
+	public void shutdown() {
+		SyncContext ctx = activeContext;
+		if (ctx != null)
+			ctx.cancel();
+		worker.shutdownNow();
+	}
+
+	/** The steps of a scope, in the order they run. */
+	List<SyncStep> stepsFor(SyncRun.Scope scope) {
+		List<SyncStep> steps = new ArrayList<>();
+		if (scope == SyncRun.Scope.UPLOAD)
+			steps.add(recordUploadStep);
+		return steps;
+	}
+
+	public boolean isRunning() {
+		SyncRun run = activeRun;
+		return run != null && run.isRunning();
+	}
+
+	/**
+	 * Starts a run in the background, or returns the run that is already active.
+	 *
+	 * @param vanID     used when the laptop has no stored central connection; with one, the connection's van is used
+	 * @param serverKey central session key of a Data Sync login, used when there is no stored central connection
+	 * @throws SyncNotConnectedException there is neither a stored central connection nor a serverKey
+	 */
+	public synchronized SyncRun start(SyncRun.Scope scope, SyncRun.Trigger trigger, String user, Integer vanID,
+			String serverKey) throws SyncNotConnectedException {
+		SyncRun running = activeRun;
+		if (running != null && running.isRunning())
+			return running;
+
+		boolean stored = centralAuthService.isEnabled() && centralAuthService.hasToken();
+		if (!stored && (serverKey == null || serverKey.isBlank()))
+			throw new SyncNotConnectedException();
+		if (centralAuthService.isEnabled())
+			vanID = centralAuthService.getVanID();
+		if (vanID == null)
+			throw new IllegalArgumentException("vanID is missing");
+		if (user == null || user.isBlank())
+			user = centralAuthService.getConnectedUser();
+		if (user == null || user.isBlank())
+			user = "auto-sync";
+
+		SyncRun run = new SyncRun(scope, trigger, user, System.currentTimeMillis());
+		store.insertRun(run);
+		SyncContext ctx = new SyncContext(run, store, vanID, user,
+				stored ? centralAuthService::getCentralSessionKey : null);
+		if (!stored)
+			ctx.setSessionKey(serverKey);
+		activeRun = run;
+		activeContext = ctx;
+		activeFuture = worker.submit(() -> execute(ctx));
+		logger.info("Sync run {} started: scope {}, trigger {}, user {}, vanID {}", run.getId(), scope, trigger,
+				user, vanID);
+		return run;
+	}
+
+	/** Starts a run and waits for it. Throws SyncAlreadyRunningException when another run is active. */
+	public SyncRun startAndWait(SyncRun.Scope scope, SyncRun.Trigger trigger, String user, Integer vanID,
+			String serverKey) throws SyncNotConnectedException, SyncAlreadyRunningException, InterruptedException {
+		SyncRun run;
+		Future<?> future;
+		synchronized (this) {
+			if (isRunning())
+				throw new SyncAlreadyRunningException();
+			run = start(scope, trigger, user, vanID, serverKey);
+			future = activeFuture;
+		}
+		try {
+			future.get();
+		} catch (java.util.concurrent.ExecutionException e) {
+			logger.warn("Sync run {} ended with an error: {}", run.getId(), e.getMessage());
+		}
+		return run;
+	}
+
+	/** Asks the active run to stop after the batch it is sending. */
+	public boolean cancel() {
+		SyncContext ctx = activeContext;
+		if (ctx == null || !ctx.getRun().isRunning())
+			return false;
+		ctx.cancel();
+		return true;
+	}
+
+	void execute(SyncContext ctx) {
+		SyncRun run = ctx.getRun();
+		try {
+			if (ctx.getSessionKey() == null) {
+				String key;
+				try {
+					key = centralAuthService.getCentralSessionKey();
+				} catch (Exception e) {
+					throw new SyncInterruptedException(CentralHttp.NO_CONNECTION);
+				}
+				if (key == null)
+					throw new SyncInterruptedException(CentralHttp.LOGIN_AGAIN, true);
+				ctx.setSessionKey(key);
+			}
+			List<SyncStep> steps = stepsFor(run.getScope());
+			for (SyncStep step : steps)
+				step.plan(ctx);
+			store.updateRun(run);
+			for (SyncStep step : steps) {
+				ctx.checkCancelled();
+				ctx.step(step.name());
+				step.run(ctx);
+			}
+			run.setOutcome(hasProblems(run) ? SyncRun.Outcome.PARTIAL : SyncRun.Outcome.SUCCESS);
+		} catch (SyncInterruptedException e) {
+			run.setOutcome(SyncRun.Outcome.INTERRUPTED);
+			run.setMessage(e.getMessage());
+			logger.warn("Sync run {} interrupted: {}", run.getId(), e.getMessage());
+		} catch (SyncCancelledException e) {
+			run.setOutcome(SyncRun.Outcome.CANCELLED);
+			run.setMessage(e.getMessage());
+			logger.info("Sync run {} stopped on request", run.getId());
+		} catch (Exception e) {
+			run.setOutcome(SyncRun.Outcome.FAILED);
+			run.setMessage(e.getMessage());
+			logger.error("Sync run {} failed: {}", run.getId(), e.getMessage(), e);
+		} finally {
+			long now = System.currentTimeMillis();
+			for (SyncRun.Item item : run.getItems()) {
+				// an item cut off part-way is waiting again
+				if (item.getStatus() == SyncRun.ItemStatus.RUNNING) {
+					item.setStatus(SyncRun.ItemStatus.PENDING);
+					store.updateItem(item);
+				}
+			}
+			run.setFinishedAt(now);
+			store.updateRun(run);
+			pendingCounter.invalidate();
+			lastRun = run;
+			activeContext = null;
+			activeRun = null;
+			logger.info("Sync run {} finished: {} ({} of {} done, {} not accepted)", run.getId(), run.getOutcome(),
+					run.getDone(), run.getTotal(), run.getRejected());
+		}
+	}
+
+	private static boolean hasProblems(SyncRun run) {
+		for (SyncRun.Item item : run.getItems())
+			if (item.getStatus() == SyncRun.ItemStatus.FAILED || item.getStatus() == SyncRun.ItemStatus.PARTIAL)
+				return true;
+		return false;
+	}
+
+	/** The last finished run: from memory, or from the history after a restart. */
+	public SyncRun getLastRun() {
+		SyncRun last = lastRun;
+		if (last != null)
+			return last;
+		List<SyncRun> recent = store.recentRuns(1);
+		return recent.isEmpty() || recent.get(0).isRunning() ? null : recent.get(0);
+	}
+
+	public JSONObject status() {
+		JSONObject s = new JSONObject();
+		JSONObject connection = new JSONObject();
+		connection.put("enabled", centralAuthService.isEnabled());
+		connection.put("state", centralAuthService.getState().name());
+		String user = centralAuthService.getConnectedUser();
+		connection.put("user", user == null ? JSONObject.NULL : user);
+		String error = centralAuthService.getLastError();
+		connection.put("lastError", error == null ? JSONObject.NULL : error);
+		s.put("connection", connection);
+		s.put("pending", pendingCounter.summary());
+		SyncRun run = activeRun;
+		s.put("run", run == null ? JSONObject.NULL : run.toJson());
+		SyncRun last = getLastRun();
+		s.put("lastRun", last == null ? JSONObject.NULL : last.toJson());
+		return s;
+	}
+
+	/** Small status for the header indicator. */
+	public JSONObject summary() {
+		JSONObject s = new JSONObject();
+		SyncRun run = activeRun;
+		s.put("running", run != null && run.isRunning());
+		if (run != null) {
+			s.put("total", run.getTotal());
+			s.put("done", run.getDone());
+		}
+		JSONObject pending = pendingCounter.summary();
+		s.put("pendingRecords", pending.optLong("records"));
+		s.put("needsAttention", pending.optLong("needsAttention"));
+		s.put("connection", centralAuthService.getState().name());
+		SyncRun last = getLastRun();
+		s.put("lastOutcome", last == null ? JSONObject.NULL : last.getOutcome().name());
+		s.put("lastFinishedAt", last == null ? 0 : last.getFinishedAt());
+		return s;
+	}
+
+	public JSONArray history(int limit) {
+		JSONArray runs = new JSONArray();
+		for (SyncRun run : store.recentRuns(limit))
+			runs.put(run.toSummaryJson());
+		return runs;
+	}
+
+	public JSONObject run(long id) {
+		SyncRun active = activeRun;
+		if (active != null && active.getId() == id)
+			return active.toJson();
+		SyncRun run = store.findRun(id);
+		return run == null ? null : run.toJson();
+	}
+}

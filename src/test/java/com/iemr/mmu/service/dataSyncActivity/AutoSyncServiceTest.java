@@ -33,6 +33,8 @@ import static org.mockito.Mockito.when;
 import java.util.List;
 import java.util.Map;
 
+import com.iemr.mmu.service.dataSyncActivity.job.SyncJobService;
+import com.iemr.mmu.service.dataSyncActivity.job.SyncRun;
 import org.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -45,16 +47,17 @@ class AutoSyncServiceTest {
 
 	private AutoSyncService service;
 	private CentralAuthService centralAuth;
-	private UploadDataToServerImpl upload;
+	private SyncJobService job;
 	private DownloadDataFromServerImpl download;
 	private DataSyncRepository repo;
 	private BenIdAutoTopUpService benId;
 	private DownloadDataFromServerTransactionalImpl inventory;
+	private SyncRun run;
 
 	@BeforeEach
 	void setUp() throws Exception {
 		centralAuth = mock(CentralAuthService.class);
-		upload = mock(UploadDataToServerImpl.class);
+		job = mock(SyncJobService.class);
 		download = mock(DownloadDataFromServerImpl.class);
 		repo = mock(DataSyncRepository.class);
 		benId = mock(BenIdAutoTopUpService.class);
@@ -65,9 +68,12 @@ class AutoSyncServiceTest {
 		when(centralAuth.getCentralSessionKey()).thenReturn("SESSION-KEY");
 		when(repo.getVanProviderServiceMapID(403)).thenReturn(1726);
 
+		run = new SyncRun(SyncRun.Scope.UPLOAD, SyncRun.Trigger.SCHEDULE, "stoptb1", 1L);
+		run.setOutcome(SyncRun.Outcome.SUCCESS);
+
 		service = new AutoSyncService();
 		ReflectionTestUtils.setField(service, "centralAuthService", centralAuth);
-		ReflectionTestUtils.setField(service, "uploadDataToServerImpl", upload);
+		ReflectionTestUtils.setField(service, "syncJobService", job);
 		ReflectionTestUtils.setField(service, "downloadDataFromServerImpl", download);
 		ReflectionTestUtils.setField(service, "dataSyncRepository", repo);
 		ReflectionTestUtils.setField(service, "benIdAutoTopUpService", benId);
@@ -80,18 +86,18 @@ class AutoSyncServiceTest {
 
 	@Test
 	void uploadUsesCentralKeyAndConnectedOperator() throws Exception {
-		when(upload.getDataToSyncToServer(403, "stoptb1", "SESSION-KEY", null)).thenReturn("Data successfully synced");
+		when(job.startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.SCHEDULE, "stoptb1", 403, null)).thenReturn(run);
 
 		service.uploadOnce();
 
-		verify(upload).getDataToSyncToServer(403, "stoptb1", "SESSION-KEY", null);
+		verify(job).startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.SCHEDULE, "stoptb1", 403, null);
 		verify(benId).triggerNow();
-		assertEquals("Data successfully synced", service.status().get("lastUploadResult"));
+		assertEquals("SUCCESS", service.status().get("lastUploadResult"));
 	}
 
 	@Test
 	void uploadIsFollowedByInventoryDownload() throws Exception {
-		when(upload.getDataToSyncToServer(403, "stoptb1", "SESSION-KEY", null)).thenReturn("Data successfully synced");
+		when(job.startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.SCHEDULE, "stoptb1", 403, null)).thenReturn(run);
 		when(inventory.downloadTransactionalData(403, "SESSION-KEY", "datasync")).thenReturn(1);
 
 		service.uploadOnce();
@@ -102,12 +108,12 @@ class AutoSyncServiceTest {
 
 	@Test
 	void inventoryDownloadFailureKeepsUploadResult() throws Exception {
-		when(upload.getDataToSyncToServer(403, "stoptb1", "SESSION-KEY", null)).thenReturn("Data successfully synced");
+		when(job.startAndWait(SyncRun.Scope.UPLOAD, SyncRun.Trigger.SCHEDULE, "stoptb1", 403, null)).thenReturn(run);
 		when(inventory.downloadTransactionalData(403, "SESSION-KEY", "datasync")).thenThrow(new RuntimeException("offline"));
 
 		service.uploadOnce();
 
-		assertEquals("Data successfully synced", service.status().get("lastUploadResult"));
+		assertEquals("SUCCESS", service.status().get("lastUploadResult"));
 		assertEquals("Inventory download: offline", service.status().get("lastError"));
 	}
 
@@ -117,7 +123,7 @@ class AutoSyncServiceTest {
 
 		service.uploadOnce();
 
-		verify(upload, never()).getDataToSyncToServer(anyInt(), anyString(), anyString(), any());
+		verify(job, never()).startAndWait(any(), any(), any(), any(), any());
 		assertEquals("No central connection - waiting for a user login", service.status().get("lastError"));
 	}
 
