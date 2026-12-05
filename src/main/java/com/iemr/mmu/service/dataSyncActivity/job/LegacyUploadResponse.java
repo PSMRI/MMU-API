@@ -40,6 +40,31 @@ public final class LegacyUploadResponse {
 	private LegacyUploadResponse() {
 	}
 
+	/** The answer of the old POST /dataSyncActivity/diagnostic-documents-to-server call. */
+	public static String documents(SyncRun run) {
+		for (SyncRun.Item item : run.getItems()) {
+			if (!SyncRun.STEP_DOCUMENTS.equals(item.getStep()))
+				continue;
+			if (item.getStatus() == SyncRun.ItemStatus.SKIPPED)
+				return NO_DATA;
+			String status = item.getStatus() == SyncRun.ItemStatus.DONE ? "success"
+					: item.getStatus() == SyncRun.ItemStatus.PARTIAL ? "partial" : "failed";
+			JSONObject response = new JSONObject();
+			response.put("response", "success".equals(status) ? "Data sync completed successfully"
+					: "Data sync completed with failures");
+			response.put("schemaName", "db_iemr");
+			response.put("tableName", "tb_diagnostic_document");
+			response.put("status", status);
+			response.put("totalRecords", item.getTotal());
+			response.put("successfulRecords", item.getAccepted());
+			response.put("failedRecords", item.getRejected());
+			if (item.getFirstReason() != null)
+				response.put("failureReasons", new JSONArray().put(item.getFirstReason()));
+			return response.toString();
+		}
+		return NO_DATA;
+	}
+
 	public static String from(SyncRun run) {
 		Map<Integer, List<SyncRun.Item>> byGroup = new LinkedHashMap<>();
 		boolean hasData = false;

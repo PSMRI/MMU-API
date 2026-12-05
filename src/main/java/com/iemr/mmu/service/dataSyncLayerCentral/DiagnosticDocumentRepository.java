@@ -45,22 +45,46 @@ public class DiagnosticDocumentRepository {
 		return rows.isEmpty() ? null : rows.get(0);
 	}
 
+	/** Start of the failure reason of a document whose file could not be read or decrypted on this laptop. */
+	public static final String UNREADABLE_REASON = "File not readable on this laptop: ";
+
+	private static final String PENDING = " (docsProcessed = 'N' OR docsProcessed = 'F') ";
+
+	// Sending again does not help a document whose file cannot be read here, so an automatic run tries such a
+	// document at most once a day. The two older reason texts were written before UNREADABLE_REASON existed.
+	private static final String NOT_PARKED = " AND NOT (docsProcessed = 'F' AND (docSyncFailureReason LIKE '"
+			+ UNREADABLE_REASON + "%' OR docSyncFailureReason LIKE 'Could not read file off shared filesystem%'"
+			+ " OR docSyncFailureReason = 'Decrypt failed') AND last_mod_date > NOW() - INTERVAL 1 DAY) ";
+
 	/***
-	 * @purpose Snapshot of every locally-pending row's metadata (docsProcessed='N' or 'F') at
-	 *          the start of a push run, taken in one query so a row this same run marks 'F'
-	 *          partway through (e.g. an auth failure) is never re-picked-up later in the same
-	 *          run - it only becomes eligible again on the next trigger, alongside whatever's
-	 *          newly 'N' by then. Only metadata is loaded here (id, hashes, filenames, etc.) -
-	 *          each row's actual file content is still read off disk and decrypted one batch at
-	 *          a time by the caller, so the whole backlog's decrypted content is never held in
-	 *          memory at once.
+	 * @purpose Snapshot of every locally-pending row's metadata (docsProcessed='N' or 'F') at the start of a
+	 *          push run, taken in one query so a row this same run marks 'F' partway through is never
+	 *          re-picked-up later in the same run. Only metadata is loaded here - each row's file is read off
+	 *          disk and decrypted one batch at a time by the caller.
+	 *
+	 * @param includeUnreadable true when a user asked for the sync: documents whose file could not be read on
+	 *                          this laptop are tried again too
 	 */
-	public List<Map<String, Object>> findPendingDocuments() {
+	public List<Map<String, Object>> findPendingDocuments(boolean includeUnreadable) {
 		String query = "SELECT id, diagnostic_order_id, external_order_id, beneficiary_id, order_type, document_type, "
 				+ "stored_file_name, stored_path, sha256_hash, content_type, original_file_name, "
-				+ "vanID, parkingPlaceID, vanSerialNo FROM db_iemr.tb_diagnostic_document "
-				+ "WHERE docsProcessed = 'N' OR docsProcessed = 'F' ORDER BY id ASC";
+				+ "vanID, parkingPlaceID, vanSerialNo FROM db_iemr.tb_diagnostic_document WHERE " + PENDING
+				+ (includeUnreadable ? "" : NOT_PARKED) + " ORDER BY id ASC";
 		return getJdbcTemplate().queryForList(query);
+	}
+
+	public int countPendingDocuments(boolean includeUnreadable) {
+		Integer count = getJdbcTemplate().queryForObject("SELECT COUNT(*) FROM db_iemr.tb_diagnostic_document WHERE "
+				+ PENDING + (includeUnreadable ? "" : NOT_PARKED), Integer.class);
+		return count == null ? 0 : count;
+	}
+
+	/** Documents that did not go through, per reason. */
+	public List<Map<String, Object>> getDocumentFailures() {
+		return getJdbcTemplate().queryForList("SELECT 'tb_diagnostic_document' AS tableName, "
+				+ "LEFT(docSyncFailureReason, 200) AS reason, COUNT(*) AS failedRows, "
+				+ "DATE_FORMAT(MAX(last_mod_date), '%d-%m-%Y %H:%i') AS lastTried "
+				+ "FROM db_iemr.tb_diagnostic_document WHERE docsProcessed = 'F' GROUP BY LEFT(docSyncFailureReason, 200)");
 	}
 
 	/***

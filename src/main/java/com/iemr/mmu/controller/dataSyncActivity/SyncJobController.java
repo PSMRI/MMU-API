@@ -37,6 +37,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.iemr.mmu.service.dataSyncActivity.DataSyncRepository;
+import com.iemr.mmu.service.dataSyncLayerCentral.DiagnosticDocumentRepository;
 import com.iemr.mmu.service.dataSyncActivity.job.SyncJobService;
 import com.iemr.mmu.service.dataSyncActivity.job.SyncNotConnectedException;
 import com.iemr.mmu.service.dataSyncActivity.job.SyncRun;
@@ -60,6 +61,9 @@ public class SyncJobController {
 
 	@Autowired
 	private DataSyncRepository dataSyncRepository;
+
+	@Autowired
+	private DiagnosticDocumentRepository diagnosticDocumentRepository;
 
 	@Operation(summary = "Start a data sync run in the background; returns the run that is active")
 	@PostMapping(value = "/start")
@@ -144,13 +148,15 @@ public class SyncJobController {
 		return response.toString();
 	}
 
-	@Operation(summary = "Records the central server did not accept, per table and reason")
+	@Operation(summary = "Records and documents that did not go through, per table and reason")
 	@GetMapping(value = "/attention")
 	public String attention() {
 		OutputResponse response = new OutputResponse();
 		try {
 			response.setResponse(
-					new JSONObject().put("records", new JSONArray(dataSyncRepository.getSyncFailures())).toString());
+					new JSONObject().put("records", new JSONArray(dataSyncRepository.getSyncFailures()))
+							.put("documents", new JSONArray(diagnosticDocumentRepository.getDocumentFailures()))
+							.toString());
 		} catch (Exception e) {
 			logger.error("Error while reading rejected records : {}", e.getMessage(), e);
 			response.setError(e);

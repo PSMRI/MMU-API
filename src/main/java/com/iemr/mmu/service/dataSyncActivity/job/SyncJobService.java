@@ -63,6 +63,9 @@ public class SyncJobService {
 	private PendingCounter pendingCounter;
 
 	@Autowired
+	private DocumentUploadStep documentUploadStep;
+
+	@Autowired
 	private RecordUploadStep recordUploadStep;
 
 	@Value("${sync.history.days:30}")
@@ -97,8 +100,11 @@ public class SyncJobService {
 	/** The steps of a scope, in the order they run. */
 	List<SyncStep> stepsFor(SyncRun.Scope scope) {
 		List<SyncStep> steps = new ArrayList<>();
-		if (scope == SyncRun.Scope.UPLOAD)
+		if (scope == SyncRun.Scope.UPLOAD) {
+			// documents first: a stored document gets its location written on its row, which then goes up with the records
+			steps.add(documentUploadStep);
 			steps.add(recordUploadStep);
+		}
 		return steps;
 	}
 
@@ -275,6 +281,7 @@ public class SyncJobService {
 		}
 		JSONObject pending = pendingCounter.summary();
 		s.put("pendingRecords", pending.optLong("records"));
+		s.put("pendingDocuments", pending.optLong("documents"));
 		s.put("needsAttention", pending.optLong("needsAttention"));
 		s.put("connection", centralAuthService.getState().name());
 		SyncRun last = getLastRun();

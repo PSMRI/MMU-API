@@ -52,6 +52,7 @@ class SyncJobServiceTest {
 	private SyncJobService service;
 	private CentralAuthService centralAuth;
 	private RecordUploadStep records;
+	private DocumentUploadStep documents;
 	private SyncRunStore store;
 	private PendingCounter pending;
 
@@ -59,6 +60,8 @@ class SyncJobServiceTest {
 	void setUp() throws Exception {
 		centralAuth = mock(CentralAuthService.class);
 		records = mock(RecordUploadStep.class);
+		documents = mock(DocumentUploadStep.class);
+		when(documents.name()).thenReturn(SyncRun.STEP_DOCUMENTS);
 		store = mock(SyncRunStore.class);
 		pending = mock(PendingCounter.class);
 		when(records.name()).thenReturn(SyncRun.STEP_RECORDS);
@@ -70,6 +73,7 @@ class SyncJobServiceTest {
 		ReflectionTestUtils.setField(service, "centralAuthService", centralAuth);
 		ReflectionTestUtils.setField(service, "pendingCounter", pending);
 		ReflectionTestUtils.setField(service, "recordUploadStep", records);
+		ReflectionTestUtils.setField(service, "documentUploadStep", documents);
 	}
 
 	@AfterEach
@@ -100,8 +104,11 @@ class SyncJobServiceTest {
 	void everyStepIsPlannedBeforeAnyStepRuns() throws Exception {
 		SyncRun run = runWithKey();
 
-		InOrder order = inOrder(records);
+		InOrder order = inOrder(documents, records);
+		order.verify(documents).plan(any());
 		order.verify(records).plan(any());
+		// documents go up before records
+		order.verify(documents).run(any());
 		order.verify(records).run(any());
 		assertEquals(SyncRun.Outcome.SUCCESS, run.getOutcome());
 		assertTrue(run.getFinishedAt() > 0);

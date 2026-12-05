@@ -33,6 +33,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import com.iemr.mmu.service.dataSyncActivity.DataSyncRepository;
+import com.iemr.mmu.service.dataSyncLayerCentral.DiagnosticDocumentRepository;
 
 /**
  * How much is waiting to go to the central server. Counting reads every upload table, so the result is kept for
@@ -51,6 +52,9 @@ public class PendingCounter {
 	@Autowired
 	private DataSyncRepository dataSyncRepository;
 
+	@Autowired
+	private DiagnosticDocumentRepository diagnosticDocumentRepository;
+
 	private volatile JSONObject cached;
 	private volatile long cachedAt;
 
@@ -58,21 +62,27 @@ public class PendingCounter {
 		cached = null;
 	}
 
-	/** records: rows waiting (including rows central rejected); needsAttention: rows central rejected. */
+	/**
+	 * records, documents: waiting, including those central rejected; needsAttention: records and documents that
+	 * did not go through.
+	 */
 	public JSONObject summary() {
 		JSONObject c = cached;
 		if (c != null && System.currentTimeMillis() - cachedAt < KEEP_MS)
 			return c;
 		JSONObject s = new JSONObject();
 		s.put("records", countRecords());
+		s.put("documents", countDocuments());
 		s.put("needsAttention", countRejected());
 		cached = s;
 		cachedAt = System.currentTimeMillis();
 		return s;
 	}
 
-	/** True when at least one row is waiting. Stops at the first table that has one. */
+	/** True when at least one document or row is waiting. Stops at the first table that has one. */
 	public boolean anythingPending() {
+		if (countDocuments() > 0)
+			return true;
 		try {
 			Set<String> seen = new HashSet<>();
 			for (RecordUploadStep.UploadTable t : recordUploadStep.uploadTables()) {
@@ -110,8 +120,23 @@ public class PendingCounter {
 		return total;
 	}
 
+	private long countDocuments() {
+		try {
+			return diagnosticDocumentRepository.countPendingDocuments(false);
+		} catch (Exception e) {
+			logger.debug("Document count skipped: {}", e.getMessage());
+			return 0;
+		}
+	}
+
 	private long countRejected() {
 		long total = 0;
+		try {
+			for (Map<String, Object> f : diagnosticDocumentRepository.getDocumentFailures())
+				total += ((Number) f.get("failedRows")).longValue();
+		} catch (Exception e) {
+			logger.debug("Rejected document count skipped: {}", e.getMessage());
+		}
 		try {
 			List<Map<String, Object>> failures = dataSyncRepository.getSyncFailures();
 			for (Map<String, Object> f : failures)
