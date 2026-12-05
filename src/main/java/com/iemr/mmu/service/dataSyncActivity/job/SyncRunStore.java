@@ -154,6 +154,20 @@ public class SyncRunStore {
 		}
 	}
 
+	/**
+	 * Tells the database that this server is a van: the edit triggers (AMRIT-DB dbiemr V157, dbidentity V41)
+	 * then set an uploaded row back to waiting when it is edited. On the central server this is never called and
+	 * the triggers do nothing.
+	 */
+	public void enableEditResync() {
+		try {
+			jdbc().update("INSERT INTO db_iemr.t_sync_local_setting (SettingName, SettingValue)"
+					+ " VALUES ('van_edit_resync', '1') ON DUPLICATE KEY UPDATE SettingValue = '1'");
+		} catch (Exception e) {
+			logger.warn("Edited rows are not marked for upload by the database on this server: {}", e.getMessage());
+		}
+	}
+
 	/** A run still marked as running when the service starts was cut off by the restart. */
 	public void closeStaleRuns() {
 		try {

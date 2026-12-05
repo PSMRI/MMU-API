@@ -288,5 +288,14 @@ class SyncJobServiceTest {
 	void runsLeftRunningByARestartAreClosedAtStartUp() {
 		service.init();
 		verify(store).closeStaleRuns();
+		// not a van: the edit triggers stay off
+		verify(store, never()).enableEditResync();
+	}
+
+	@Test
+	void aVanSwitchesOnTheEditTriggersAtStartUp() throws Exception {
+		storedConnection("KEY");
+		service.init();
+		verify(store).enableEditResync();
 	}
 }

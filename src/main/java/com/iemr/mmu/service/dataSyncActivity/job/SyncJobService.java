@@ -80,6 +80,10 @@ public class SyncJobService {
 	@Value("${sync.history.days:30}")
 	private int historyDays;
 
+	// a van without a stored central connection sets this to have its edited rows uploaded again
+	@Value("${sync.editResync.enabled:false}")
+	private boolean editResyncEnabled;
+
 	private volatile SyncRun activeRun;
 	private volatile SyncContext activeContext;
 	private volatile Future<?> activeFuture;
@@ -97,6 +101,9 @@ public class SyncJobService {
 	public void init() {
 		store.closeStaleRuns();
 		store.trim(historyDays);
+		// a server that keeps a central connection is a van
+		if (centralAuthService.isEnabled() || editResyncEnabled)
+			store.enableEditResync();
 	}
 
 	@PreDestroy

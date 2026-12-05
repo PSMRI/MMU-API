@@ -216,6 +216,39 @@ class SyncSqlLocalDbIT {
 	}
 
 	@Test
+	void onAVanAnEditOfAnUploadedRowMakesItWaitAgain() throws Exception {
+		Integer triggers = jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TRIGGERS"
+				+ " WHERE TRIGGER_NAME LIKE 'trg_sync_edit_%'", Integer.class);
+		assumeTrue(triggers != null && triggers > 0, "the edit triggers are not installed (AMRIT-DB V157)");
+		String[] r = rowToPlayWith();
+		assumeTrue(r != null, "no table with a row");
+		SyncRunStore store = new SyncRunStore();
+		ReflectionTestUtils.setField(store, "dataSource", jdbc.getDataSource());
+		Map<String, Object> before = flags(r);
+		String switchBefore = jdbc.queryForObject(
+				"SELECT SettingValue FROM db_iemr.t_sync_local_setting WHERE SettingName = 'van_edit_resync'",
+				String.class);
+		try {
+			store.enableEditResync();
+			// uploaded by the sync
+			repo.updateProcessedFlagInVan(r[0], r[1], List.of(r[3]), r[2], "sync-it", "P", "null");
+			assertEquals("P", String.valueOf(flags(r).get("Processed")).trim());
+			// edited by a user, by code that does not touch the sync flag
+			jdbc.update("UPDATE " + r[0] + "." + r[1] + " SET ModifiedBy = 'sync-it-edit' WHERE " + r[2] + " = ?",
+					r[3]);
+			assertEquals("U", String.valueOf(flags(r).get("Processed")).trim());
+			assertTrue(repo.countPendingUpload(r[0], r[1]) >= 1);
+			// uploaded again
+			repo.markUploaded(r[0], r[1], r[2], List.of(r[3]), new HashMap<>(), null, "sync-it");
+			assertEquals("P", String.valueOf(flags(r).get("Processed")).trim());
+		} finally {
+			jdbc.update("UPDATE db_iemr.t_sync_local_setting SET SettingValue = ? WHERE SettingName = 'van_edit_resync'",
+					switchBefore);
+			restore(r, before);
+		}
+	}
+
+	@Test
 	void runsAreKeptAndReadBack() {
 		SyncRunStore store = new SyncRunStore();
 		ReflectionTestUtils.setField(store, "dataSource", jdbc.getDataSource());
