@@ -74,6 +74,9 @@ public class SyncJobService {
 	@Autowired
 	private RecordUploadStep recordUploadStep;
 
+	@Autowired
+	private CentralDownloadSteps centralDownloadSteps;
+
 	@Value("${sync.history.days:30}")
 	private int historyDays;
 
@@ -116,6 +119,8 @@ public class SyncJobService {
 			// documents first: a stored document gets its location written on its row, which then goes up with the records
 			steps.add(documentUploadStep);
 			steps.add(recordUploadStep);
+		} else {
+			steps.add(centralDownloadSteps.forScope(scope));
 		}
 		return steps;
 	}

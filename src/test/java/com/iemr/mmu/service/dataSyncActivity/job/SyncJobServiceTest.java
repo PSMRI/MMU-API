@@ -247,6 +247,24 @@ class SyncJobServiceTest {
 	}
 
 	@Test
+	void aDownloadScopeRunsItsOwnStepAndNotTheUpload() throws Exception {
+		CentralDownloadSteps downloads = mock(CentralDownloadSteps.class);
+		SyncStep masters = mock(SyncStep.class);
+		when(masters.name()).thenReturn(SyncRun.STEP_MASTERS);
+		when(downloads.forScope(SyncRun.Scope.MASTERS)).thenReturn(masters);
+		ReflectionTestUtils.setField(service, "centralDownloadSteps", downloads);
+
+		SyncRun run = service.startAndWait(SyncRun.Scope.MASTERS, SyncRun.Trigger.MANUAL, "nurse", 12, "SERVER-KEY");
+
+		assertEquals(SyncRun.Outcome.SUCCESS, run.getOutcome());
+		verify(masters).run(any());
+		verify(records, never()).run(any());
+		verify(documents, never()).run(any());
+		// the BenID top-up belongs to the upload
+		verify(benId, never()).triggerNow();
+	}
+
+	@Test
 	void listenersAreToldWhenARunIsClosed() throws Exception {
 		java.util.List<SyncRun> closed = new java.util.ArrayList<>();
 		service.addRunListener(closed::add);

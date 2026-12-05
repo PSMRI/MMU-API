@@ -344,6 +344,15 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		}
 	}
 	
+	/** Master download counters for the sync job: tables to download, tables done, tables that failed. */
+	public static int[] getDownloadCounts() {
+		return new int[] { totalCounter, progressCounter, failedCounter };
+	}
+
+	public static String getFailedMasterNames() {
+		return failedMasters == null ? "" : failedMasters.toString();
+	}
+
 	public Map<String, Object> getDownloadStatus() {
 		Map<String, Object> resultMap = new HashMap<>();
 		resultMap.put("percentage", Math

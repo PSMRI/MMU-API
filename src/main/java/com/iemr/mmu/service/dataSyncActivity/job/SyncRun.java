@@ -198,6 +198,13 @@ public class SyncRun {
 			setReasonIfFirst(reason);
 		}
 
+		/** For work that reports running totals instead of batches. Only the worker thread of the run calls this. */
+		public void set(int totalRows, int acceptedRows, int rejectedRows) {
+			total = totalRows;
+			accepted = acceptedRows;
+			rejected = rejectedRows;
+		}
+
 		public void setReasonIfFirst(String reason) {
 			if (firstReason == null && reason != null && !reason.isBlank())
 				firstReason = reason.length() > 500 ? reason.substring(0, 500) : reason;

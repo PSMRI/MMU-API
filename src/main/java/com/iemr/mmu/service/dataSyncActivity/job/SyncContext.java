@@ -138,6 +138,12 @@ public class SyncContext {
 		store.updateItem(item);
 	}
 
+	/** Progress of work that reports running totals. */
+	public void report(SyncRun.Item item, int total, int accepted, int rejected) {
+		item.set(total, accepted, rejected);
+		store.updateItem(item);
+	}
+
 	/** Closes an item with the status its counts give. */
 	public void finished(SyncRun.Item item) {
 		SyncRun.ItemStatus status;
