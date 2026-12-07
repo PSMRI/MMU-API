@@ -271,6 +271,12 @@ class DicomUtilTest {
 		while (pos < f.length) {
 			int group = u16(f, pos);
 			int element = u16(f, pos + 2);
+			if (metaEnd != null && group != 0x0002) {
+				// The first dataset element must start exactly where the declared meta group length ends.
+				assertEquals((int) metaEnd, pos, "file meta group length (0002,0000) does not match the meta group");
+				previousTag = -1; // dataset starts a new ascending run after the meta group
+				metaEnd = null;
+			}
 			long tag = ((long) group << 16) | element;
 			assertTrue(tag > previousTag, String.format("tags out of order at %08X", tag));
 			previousTag = tag;
@@ -302,10 +308,6 @@ class DicomUtilTest {
 				out.put(key, new String(value, StandardCharsets.UTF_8).replace("\0", "").trim());
 			}
 			pos += header + length;
-			if (metaEnd != null && pos == metaEnd) {
-				previousTag = -1; // dataset starts a new ascending run after the meta group
-				metaEnd = null;
-			}
 		}
 		assertEquals(f.length, pos, "file must be consumed exactly");
 		return out;

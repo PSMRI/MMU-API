@@ -51,6 +51,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.util.unit.DataSize;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -100,6 +101,17 @@ public class ChunkedUploadService {
 	@Value("${clinical.documents.chunk-session-ttl-hours:24}")
 	private long sessionTtlHours;
 
+	/** The largest part a multipart request may carry (Spring's default is 1MB): a chunk must fit in it. */
+	@Value("${spring.servlet.multipart.max-file-size:1MB}")
+	private String multipartMaxFileSize;
+
+	/** The largest whole multipart request (Spring's default is 10MB): a chunk plus its part headers. */
+	@Value("${spring.servlet.multipart.max-request-size:10MB}")
+	private String multipartMaxRequestSize;
+
+	/** Room left in a chunk request for the multipart boundary and part headers. */
+	static final long MULTIPART_OVERHEAD_BYTES = 16L * 1024;
+
 	@Autowired
 	private ClinicalDocumentService documentService;
 
@@ -133,6 +145,7 @@ public class ChunkedUploadService {
 	/** What is kept in session.json. */
 	static final class Session {
 		String sessionId;
+		String ownerUserId; // the authenticated user who started it; the only one who may use it
 		long createdAtMillis;
 		UploadRequest request;
 		String studyInstanceUid;
@@ -154,7 +167,10 @@ public class ChunkedUploadService {
 
 	// ------------------------------------------------------------------ start
 
-	public Map<String, Object> start(StartRequest body) throws IOException {
+	/** ownerUserId: the authenticated caller; every later call on the session must come from the same user. */
+	public Map<String, Object> start(StartRequest body, String ownerUserId) throws IOException {
+		requireCaller(ownerUserId);
+		cryptoUtil.checkCanEncrypt();
 		if (body == null) {
 			throw new IllegalArgumentException("Request body is required");
 		}
@@ -173,10 +189,11 @@ public class ChunkedUploadService {
 		documentService.validateFileCount(body.files.size());
 
 		long chunkSize = body.chunkSizeBytes != null ? body.chunkSizeBytes : defaultChunkSize;
-		chunkSize = Math.max(MIN_CHUNK_SIZE, Math.min(MAX_CHUNK_SIZE, chunkSize));
+		chunkSize = Math.max(MIN_CHUNK_SIZE, Math.min(maxChunkSize(), chunkSize));
 
 		Session session = new Session();
 		session.sessionId = UUID.randomUUID().toString();
+		session.ownerUserId = ownerUserId;
 		session.createdAtMillis = System.currentTimeMillis();
 		session.request = request;
 		session.studyInstanceUid = DicomUtil.newUid();
@@ -210,8 +227,10 @@ public class ChunkedUploadService {
 
 		Files.createDirectories(sessionDir(session.sessionId));
 		writeSession(session);
-		logger.info("Started chunked clinical-document upload {} for beneficiaryID={} ({} files)", session.sessionId,
+		// The session id is a bearer of the upload: kept out of info logs.
+		logger.info("Started chunked clinical-document upload for beneficiaryID={} ({} files)",
 				request.beneficiaryID, session.files.size());
+		logger.debug("Chunked upload session id: {}", session.sessionId);
 
 		Map<String, Object> response = ctx.summary();
 		response.put("sessionId", session.sessionId);
@@ -222,18 +241,18 @@ public class ChunkedUploadService {
 
 	// ------------------------------------------------------------------ chunk
 
-	public Map<String, Object> uploadChunk(String sessionId, int fileIndex, int chunkIndex, byte[] data)
-			throws IOException {
+	public Map<String, Object> uploadChunk(String sessionId, String callerUserId, int fileIndex, int chunkIndex,
+			byte[] data) throws IOException {
 		// Same lock as complete/cancel/expiry, held from reading the session to writing the chunk: a cancel
 		// can no longer delete the session between those steps and leave an orphan chunk behind.
 		synchronized (lock(sessionId)) {
-			return uploadChunkLocked(sessionId, fileIndex, chunkIndex, data);
+			return uploadChunkLocked(sessionId, callerUserId, fileIndex, chunkIndex, data);
 		}
 	}
 
-	private Map<String, Object> uploadChunkLocked(String sessionId, int fileIndex, int chunkIndex, byte[] data)
-			throws IOException {
-		Session session = readSession(sessionId);
+	private Map<String, Object> uploadChunkLocked(String sessionId, String callerUserId, int fileIndex,
+			int chunkIndex, byte[] data) throws IOException {
+		Session session = readOwnSession(sessionId, callerUserId);
 		SessionFile file = file(session, fileIndex);
 		if (file.result != null) {
 			throw new IllegalArgumentException("File " + fileIndex + " is already completed");
@@ -271,17 +290,21 @@ public class ChunkedUploadService {
 
 	// ------------------------------------------------------------------ status
 
-	public Map<String, Object> status(String sessionId) throws IOException {
-		Session session = readSession(sessionId);
-		Map<String, Object> response = new LinkedHashMap<>();
-		response.put("sessionId", sessionId);
-		response.put("beneficiaryID", session.request.beneficiaryID);
-		response.put("documentType", ClinicalDocumentService.normaliseDocumentType(session.request.documentType));
-		response.put("externalOrderId", session.externalOrderId);
-		response.put("studyInstanceUID", session.studyInstanceUid);
-		response.put("chunkSizeBytes", session.chunkSize);
-		response.putAll(progress(session));
-		return response;
+	public Map<String, Object> status(String sessionId, String callerUserId) throws IOException {
+		// Under the session lock, like complete and cancel: the manifest and the chunk directory are read
+		// together, so a file completed in between is never reported as pending with every chunk missing.
+		synchronized (lock(sessionId)) {
+			Session session = readOwnSession(sessionId, callerUserId);
+			Map<String, Object> response = new LinkedHashMap<>();
+			response.put("sessionId", sessionId);
+			response.put("beneficiaryID", session.request.beneficiaryID);
+			response.put("documentType", ClinicalDocumentService.normaliseDocumentType(session.request.documentType));
+			response.put("externalOrderId", session.externalOrderId);
+			response.put("studyInstanceUID", session.studyInstanceUid);
+			response.put("chunkSizeBytes", session.chunkSize);
+			response.putAll(progress(session));
+			return response;
+		}
 	}
 
 	// ------------------------------------------------------------------ complete
@@ -292,9 +315,9 @@ public class ChunkedUploadService {
 	 *         a server-side error (disk, database) leaves the chunks in place so complete can
 	 *         simply be called again.
 	 */
-	public Map<String, Object> complete(String sessionId, int fileIndex) throws IOException {
+	public Map<String, Object> complete(String sessionId, String callerUserId, int fileIndex) throws IOException {
 		synchronized (lock(sessionId)) {
-			Session session = readSession(sessionId);
+			Session session = readOwnSession(sessionId, callerUserId);
 			SessionFile file = file(session, fileIndex);
 			if (file.result != null) {
 				return withIndex(file, file.result); // already done: same answer, no second row
@@ -351,9 +374,9 @@ public class ChunkedUploadService {
 
 	// ------------------------------------------------------------------ cancel / cleanup
 
-	public void cancel(String sessionId) throws IOException {
+	public void cancel(String sessionId, String callerUserId) throws IOException {
 		synchronized (lock(sessionId)) {
-			readSession(sessionId); // 404-style error if unknown
+			readOwnSession(sessionId, callerUserId); // 404-style error if unknown or not the caller's
 			deleteRecursively(sessionDir(sessionId));
 		}
 		locks.remove(sessionId);
@@ -377,14 +400,23 @@ public class ChunkedUploadService {
 			for (Path dir : dirs) {
 				try {
 					if (Files.isDirectory(dir) && Files.getLastModifiedTime(dir).toInstant().isBefore(cutoff)) {
+						boolean deleted = false;
 						synchronized (lock(dir.getFileName().toString())) {
-							deleteRecursively(dir);
+							// Checked again under the lock: a chunk written while this waited refreshed the
+							// session's last activity, and that session must not be deleted.
+							if (Files.isDirectory(dir) && Files.getLastModifiedTime(dir).toInstant().isBefore(cutoff)) {
+								deleteRecursively(dir);
+								deleted = true;
+							}
 						}
-						locks.remove(dir.getFileName().toString());
-						logger.info("Deleted expired chunked upload session {}", dir.getFileName());
+						if (deleted) {
+							locks.remove(dir.getFileName().toString());
+							logger.info("Deleted an expired chunked upload session");
+							logger.debug("Expired chunked upload session id: {}", dir.getFileName());
+						}
 					}
 				} catch (IOException e) {
-					logger.warn("Could not delete expired upload session {}: {}", dir, e.getMessage());
+					logger.warn("Could not delete an expired upload session: {}", e.getMessage());
 				}
 			}
 		} catch (IOException e) {
@@ -481,9 +513,15 @@ public class ChunkedUploadService {
 		ByteArrayOutputStream out = new ByteArrayOutputStream((int) file.sizeBytes);
 		for (int i = 0; i < file.totalChunks; i++) {
 			Path chunk = chunkPath(session.sessionId, file.fileIndex, i);
-			String decrypted = cryptoUtil.decrypt(new String(Files.readAllBytes(chunk), StandardCharsets.UTF_8));
-			if (decrypted == null) {
-				Files.deleteIfExists(chunk); // unreadable: make the client resend it
+			String decrypted;
+			try {
+				decrypted = cryptoUtil.decryptOrExplain(new String(Files.readAllBytes(chunk), StandardCharsets.UTF_8));
+			} catch (CryptoUtil.KeyUnavailableException e) {
+				// The chunk may be intact: its key is just not configured here (e.g. after a restart with another
+				// key). Kept, so restoring the key lets the next complete succeed. Retryable.
+				throw new IOException("Chunk " + i + " cannot be decrypted with the configured keys: " + e.getMessage());
+			} catch (CryptoUtil.CorruptedDataException e) {
+				Files.deleteIfExists(chunk); // damaged: make the client resend it
 				throw new IllegalStateException("Chunk " + i + " could not be read; please resend it");
 			}
 			out.write(Base64.getDecoder().decode(decrypted));
@@ -521,6 +559,51 @@ public class ChunkedUploadService {
 				.toString();
 	}
 
+	/**
+	 * The chunk size cap: MAX_CHUNK_SIZE, or less when the multipart limits would not let a chunk of that size
+	 * through to uploadChunk (the part limit, and the request limit less the multipart overhead).
+	 */
+	long maxChunkSize() {
+		long cap = MAX_CHUNK_SIZE;
+		long part = limitBytes(multipartMaxFileSize, DataSize.ofMegabytes(1).toBytes());
+		if (part >= 0) {
+			cap = Math.min(cap, part);
+		}
+		long request = limitBytes(multipartMaxRequestSize, DataSize.ofMegabytes(10).toBytes());
+		if (request >= 0) {
+			cap = Math.min(cap, request - MULTIPART_OVERHEAD_BYTES);
+		}
+		return Math.max(MIN_CHUNK_SIZE, cap);
+	}
+
+	/** A Spring multipart limit in bytes (negative = unlimited); fallback when unreadable. */
+	private static long limitBytes(String value, long fallback) {
+		try {
+			return value == null || value.isBlank() ? fallback : DataSize.parse(value.trim()).toBytes();
+		} catch (RuntimeException e) {
+			return fallback;
+		}
+	}
+
+	private static void requireCaller(String userId) {
+		if (userId == null || userId.isBlank()) {
+			throw new IllegalArgumentException("An authenticated user is required");
+		}
+	}
+
+	/**
+	 * The session, only for the user who started it. Another user (or a session with no recorded owner) gets
+	 * the same answer as an unknown session, so nothing about it is revealed or changed.
+	 */
+	private Session readOwnSession(String sessionId, String callerUserId) throws IOException {
+		requireCaller(callerUserId);
+		Session session = readSession(sessionId);
+		if (session.ownerUserId == null || !session.ownerUserId.equals(callerUserId)) {
+			throw new IllegalArgumentException("Upload session not found or expired");
+		}
+		return session;
+	}
+
 	private Object lock(String sessionId) {
 		return locks.computeIfAbsent(sessionId, k -> new Object());
 	}
@@ -528,7 +611,7 @@ public class ChunkedUploadService {
 	private Session readSession(String sessionId) throws IOException {
 		Path file = sessionDir(sessionId).resolve(SESSION_FILE);
 		if (!Files.isRegularFile(file)) {
-			throw new IllegalArgumentException("Upload session not found or expired: " + sessionId);
+			throw new IllegalArgumentException("Upload session not found or expired");
 		}
 		return GSON.fromJson(Files.readString(file, StandardCharsets.UTF_8), Session.class);
 	}

@@ -9,17 +9,15 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
-import org.springframework.web.client.RestTemplate;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
@@ -64,14 +62,17 @@ public class DiagnosticDocumentPushServiceImpl {
 	@Value("${diagnosticDocument.push.batchSize:3}")
 	private int batchSize;
 
-	// Finite waits (same defaults as the van-to-server upload): this push runs on the single automatic-sync
-	// worker while it holds the sync lock, so a central server that accepts the request but never answers
-	// must not block inventory download and every later sync.
+	// This push runs on the single automatic-sync worker while it holds the sync lock, so a stalled central
+	// server must not block inventory download and every later sync. Bounds:
+	// - connectTimeoutMs: establishing the connection;
+	// - requestTimeoutMs: the whole request after that - writing the body, waiting for the answer and reading
+	//   it. A server that accepts the connection but stops reading the upload is covered too: at the deadline
+	//   the exchange is cancelled and its connection closed. Defaults to readTimeoutMs, the previous setting.
 	@Value("${diagnosticDocument.push.connectTimeoutMs:60000}")
 	private int connectTimeoutMs;
 
-	@Value("${diagnosticDocument.push.readTimeoutMs:600000}")
-	private int readTimeoutMs;
+	@Value("${diagnosticDocument.push.requestTimeoutMs:${diagnosticDocument.push.readTimeoutMs:600000}}")
+	private long requestTimeoutMs;
 
 	@Autowired
 	private DiagnosticDocumentRepository diagnosticDocumentRepository;
@@ -147,12 +148,8 @@ public class DiagnosticDocumentPushServiceImpl {
 			List<Map<String, Object>> acks;
 			try {
 				HttpEntity<Object> request = RestTemplateUtil.createRequestEntity(requestOBJ, Authorization, "datasync");
-				SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-				factory.setConnectTimeout(connectTimeoutMs);
-				factory.setReadTimeout(readTimeoutMs);
-				RestTemplate restTemplate = new RestTemplate(factory);
-				ResponseEntity<String> response = restTemplate.exchange(diagnosticDocumentUploadUrl, HttpMethod.POST,
-						request, String.class);
+				ResponseEntity<String> response = postWithDeadline(diagnosticDocumentUploadUrl, request,
+						connectTimeoutMs, requestTimeoutMs);
 
 				if (response == null || !response.hasBody()) {
 					logger.warn("No response body from central server for diagnostic document push, marking batch failed");
@@ -290,5 +287,54 @@ public class DiagnosticDocumentPushServiceImpl {
 		}
 		int slashIndex = contentType.indexOf('/');
 		return slashIndex >= 0 && slashIndex < contentType.length() - 1 ? contentType.substring(slashIndex + 1) : "bin";
+	}
+
+	/** Headers the JDK client sets itself and refuses from the caller. */
+	private static final java.util.Set<String> CLIENT_MANAGED_HEADERS = java.util.Set.of("content-length", "host",
+			"connection", "expect", "upgrade");
+
+	/**
+	 * POSTs the entity's body (a JSON string) with its headers. The whole exchange - body write, response
+	 * headers and body - must finish within requestTimeoutMs; otherwise it is cancelled, which closes the
+	 * connection, and an IllegalStateException says it timed out.
+	 */
+	static ResponseEntity<String> postWithDeadline(String url, HttpEntity<Object> request, int connectTimeoutMs,
+			long requestTimeoutMs) throws java.io.IOException {
+		java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
+				.connectTimeout(java.time.Duration.ofMillis(connectTimeoutMs)).build();
+		java.net.http.HttpRequest.Builder builder = java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+				.timeout(java.time.Duration.ofMillis(requestTimeoutMs))
+				.POST(java.net.http.HttpRequest.BodyPublishers.ofString(String.valueOf(request.getBody()),
+						StandardCharsets.UTF_8));
+		request.getHeaders().forEach((name, values) -> {
+			if (!CLIENT_MANAGED_HEADERS.contains(name.toLowerCase(java.util.Locale.ROOT))) {
+				values.forEach(value -> builder.header(name, value));
+			}
+		});
+		java.util.concurrent.CompletableFuture<java.net.http.HttpResponse<String>> exchange = client
+				.sendAsync(builder.build(), java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+		try {
+			java.net.http.HttpResponse<String> response = exchange.get(requestTimeoutMs, TimeUnit.MILLISECONDS);
+			if (response.statusCode() < 200 || response.statusCode() > 299) {
+				// as RestTemplate did: an HTTP error status is a failed call, not an answer to parse
+				throw new java.io.IOException("Central server returned HTTP " + response.statusCode());
+			}
+			return ResponseEntity.status(response.statusCode()).body(response.body());
+		} catch (java.util.concurrent.TimeoutException e) {
+			exchange.cancel(true); // aborts the exchange and closes its connection
+			throw new IllegalStateException("Diagnostic document push timed out after " + requestTimeoutMs
+					+ " ms (connection closed)", e);
+		} catch (InterruptedException e) {
+			exchange.cancel(true);
+			Thread.currentThread().interrupt();
+			throw new java.io.IOException("Diagnostic document push interrupted", e);
+		} catch (java.util.concurrent.ExecutionException e) {
+			Throwable cause = e.getCause();
+			if (cause instanceof java.net.http.HttpTimeoutException) {
+				throw new IllegalStateException("Diagnostic document push timed out after " + requestTimeoutMs
+						+ " ms (connection closed)", cause);
+			}
+			throw new java.io.IOException("Error calling central server: " + cause.getMessage(), cause);
+		}
 	}
 }

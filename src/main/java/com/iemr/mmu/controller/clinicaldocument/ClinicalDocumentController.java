@@ -32,6 +32,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -79,6 +81,15 @@ public class ClinicalDocumentController {
 		Object run() throws Exception;
 	}
 
+	/**
+	 * The authenticated user's id (RoleAuthenticationFilter sets it as the principal). A chunked-upload session
+	 * belongs to the user who started it; null when there is none, which the service rejects.
+	 */
+	private static String currentUserId() {
+		Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+		return auth == null ? null : auth.getName();
+	}
+
 	private String respond(String action, Call call) {
 		OutputResponse response = new OutputResponse();
 		try {
@@ -97,11 +108,13 @@ public class ClinicalDocumentController {
 	// ------------------------------------------------------------------ chunked, resumable upload (FR-22)
 
 	@Operation(summary = "Chunked upload, step 1: declare the beneficiary and the files (name, size, optional sha256). "
-			+ "Returns a sessionId, the chunk size and how many chunks each file has.")
+			+ "Returns a sessionId, the chunk size and how many chunks each file has. The session belongs to the "
+			+ "user who started it: only that user can send chunks, read its status, complete or cancel it.")
 	@PostMapping(value = "/upload/start", consumes = MediaType.APPLICATION_JSON_VALUE,
 			produces = MediaType.APPLICATION_JSON_VALUE)
 	public String startChunkedUpload(@RequestBody String body) {
-		return respond("start", () -> chunkedUploadService.start(GSON.fromJson(body, StartRequest.class)));
+		return respond("start", () -> chunkedUploadService.start(GSON.fromJson(body, StartRequest.class),
+				currentUserId()));
 	}
 
 	@Operation(summary = "Chunked upload, step 2: send one chunk (multipart part 'chunk'). Sending a chunk again "
@@ -111,21 +124,22 @@ public class ClinicalDocumentController {
 	public String uploadChunk(@PathVariable String sessionId, @PathVariable int fileIndex,
 			@PathVariable int chunkIndex, @RequestParam("chunk") MultipartFile chunk) {
 		return respond("chunk",
-				() -> chunkedUploadService.uploadChunk(sessionId, fileIndex, chunkIndex, chunk.getBytes()));
+				() -> chunkedUploadService.uploadChunk(sessionId, currentUserId(), fileIndex, chunkIndex,
+						chunk.getBytes()));
 	}
 
 	@Operation(summary = "Chunked upload: progress of every file and the chunks still missing (to resume after "
 			+ "a dropped connection).")
 	@GetMapping(value = "/upload/{sessionId}", produces = MediaType.APPLICATION_JSON_VALUE)
 	public String chunkedUploadStatus(@PathVariable String sessionId) {
-		return respond("status", () -> chunkedUploadService.status(sessionId));
+		return respond("status", () -> chunkedUploadService.status(sessionId, currentUserId()));
 	}
 
 	@Operation(summary = "Chunked upload, step 3: join a file's chunks and save it (same checks and DICOM "
 			+ "conversion as /upload). Safe to call again: returns the same result without a second document.")
 	@PostMapping(value = "/upload/{sessionId}/files/{fileIndex}/complete", produces = MediaType.APPLICATION_JSON_VALUE)
 	public String completeChunkedFile(@PathVariable String sessionId, @PathVariable int fileIndex) {
-		return respond("complete", () -> chunkedUploadService.complete(sessionId, fileIndex));
+		return respond("complete", () -> chunkedUploadService.complete(sessionId, currentUserId(), fileIndex));
 	}
 
 	@Operation(summary = "Chunked upload: cancel the session and delete its unfinished chunks. "
@@ -133,7 +147,7 @@ public class ClinicalDocumentController {
 	@DeleteMapping(value = "/upload/{sessionId}", produces = MediaType.APPLICATION_JSON_VALUE)
 	public String cancelChunkedUpload(@PathVariable String sessionId) {
 		return respond("cancel", () -> {
-			chunkedUploadService.cancel(sessionId);
+			chunkedUploadService.cancel(sessionId, currentUserId());
 			return java.util.Map.of("sessionId", sessionId, "cancelled", true);
 		});
 	}

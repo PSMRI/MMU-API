@@ -148,8 +148,8 @@ class RoleAuthenticationFilterTest {
 		filter.doFilter(new MockHttpServletRequest("POST", "/ANC/save"), new MockHttpServletResponse(), chain);
 
 		assertNull(SecurityContextHolder.getContext().getAuthentication());
-		// The early return and the finally block both forward the request.
-		verify(chain, org.mockito.Mockito.times(2)).doFilter(any(), any());
+		// The early return leaves forwarding to the finally block: the request goes on exactly once.
+		verify(chain, org.mockito.Mockito.times(1)).doFilter(any(), any());
 	}
 
 	@Test

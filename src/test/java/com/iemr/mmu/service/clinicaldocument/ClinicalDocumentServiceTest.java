@@ -63,6 +63,8 @@ class ClinicalDocumentServiceTest {
 	@BeforeEach
 	void setUp() {
 		MockitoAnnotations.openMocks(this);
+		ReflectionTestUtils.setField(cryptoUtil, "configuredKey", Base64.getEncoder().encodeToString(new byte[32]));
+		ReflectionTestUtils.invokeMethod(cryptoUtil, "init");
 		ReflectionTestUtils.setField(service, "cryptoUtil", cryptoUtil);
 		ReflectionTestUtils.setField(service, "storageRoot", storageRoot.toString());
 		ReflectionTestUtils.setField(service, "maxFileSizeBytes", 5L * 1024 * 1024);
@@ -164,6 +166,16 @@ class ClinicalDocumentServiceTest {
 		assertArrayEquals(pdf, readStored(saved.get(2)), "PDF stored byte-for-byte");
 		assertEquals(Boolean.TRUE, files(response).get(0).get("convertedToDicom"));
 		assertEquals(Boolean.FALSE, files(response).get(2).get("convertedToDicom"));
+	}
+
+	@Test
+	void uploadIsRefusedWhenNoEncryptionKeyIsConfigured() {
+		ReflectionTestUtils.setField(cryptoUtil, "configuredKey", "");
+		ReflectionTestUtils.invokeMethod(cryptoUtil, "init");
+		byte[] pdf = "%PDF-1.4\nhello".getBytes(StandardCharsets.US_ASCII);
+		org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> service.uploadDocuments(request(),
+				List.of(new MockMultipartFile("files", "a.pdf", "application/pdf", pdf))));
+		verify(repository, org.mockito.Mockito.never()).insertDocument(org.mockito.ArgumentMatchers.any());
 	}
 
 	@Test

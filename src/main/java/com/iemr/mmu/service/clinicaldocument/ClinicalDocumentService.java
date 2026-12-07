@@ -134,6 +134,7 @@ public class ClinicalDocumentService {
 	 *         files, unknown beneficiary).
 	 */
 	public Map<String, Object> uploadDocuments(UploadRequest request, List<MultipartFile> files) {
+		cryptoUtil.checkCanEncrypt();
 		validateRequest(request);
 		if (files == null || files.isEmpty()) {
 			throw new IllegalArgumentException("At least one file is required");
