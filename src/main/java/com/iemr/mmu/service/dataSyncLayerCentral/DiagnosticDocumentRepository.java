@@ -86,10 +86,14 @@ public class DiagnosticDocumentRepository {
 	 *          would keep showing a stale S3 key while docsProcessed says 'F'. docSyncedDate is
 	 *          left untouched - it records the last time this row was actually confirmed synced,
 	 *          if ever.
+	 *          A row already at 'P' is left untouched (status and S3 key): the manual push does not take the
+	 *          automatic sync's lock, so a stale failure from one run must not hide a document another run
+	 *          has just pushed. Rows at 'N' or 'F' are still updated, so they stay eligible for retry.
 	 */
 	public void markPushFailed(Long id, String reason) {
 		String update = "UPDATE db_iemr.tb_diagnostic_document SET processed = 'N', docsProcessed = 'F', "
-				+ "s3_path = NULL, docSyncFailureReason = ?, last_mod_date = NOW() WHERE id = ?";
+				+ "s3_path = NULL, docSyncFailureReason = ?, last_mod_date = NOW() "
+				+ "WHERE id = ? AND (docsProcessed IS NULL OR docsProcessed <> 'P')";
 		getJdbcTemplate().update(update, reason, id);
 	}
 }

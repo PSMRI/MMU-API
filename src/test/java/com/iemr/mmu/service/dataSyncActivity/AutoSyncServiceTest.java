@@ -40,6 +40,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import com.iemr.mmu.service.benid.BenIdAutoTopUpService;
 import com.iemr.mmu.service.benid.CentralAuthService;
+import com.iemr.mmu.service.dataSyncLayerCentral.DiagnosticDocumentPushServiceImpl;
 
 class AutoSyncServiceTest {
 
@@ -50,6 +51,7 @@ class AutoSyncServiceTest {
 	private DataSyncRepository repo;
 	private BenIdAutoTopUpService benId;
 	private DownloadDataFromServerTransactionalImpl inventory;
+	private DiagnosticDocumentPushServiceImpl documents;
 
 	@BeforeEach
 	void setUp() throws Exception {
@@ -59,6 +61,7 @@ class AutoSyncServiceTest {
 		repo = mock(DataSyncRepository.class);
 		benId = mock(BenIdAutoTopUpService.class);
 		inventory = mock(DownloadDataFromServerTransactionalImpl.class);
+		documents = mock(DiagnosticDocumentPushServiceImpl.class);
 		when(centralAuth.isEnabled()).thenReturn(true);
 		when(centralAuth.getVanID()).thenReturn(403);
 		when(centralAuth.getConnectedUser()).thenReturn("stoptb1");
@@ -72,6 +75,7 @@ class AutoSyncServiceTest {
 		ReflectionTestUtils.setField(service, "dataSyncRepository", repo);
 		ReflectionTestUtils.setField(service, "benIdAutoTopUpService", benId);
 		ReflectionTestUtils.setField(service, "downloadDataFromServerTransactional", inventory);
+		ReflectionTestUtils.setField(service, "diagnosticDocumentPushService", documents);
 		ReflectionTestUtils.setField(service, "inventoryDownloadEnabled", true);
 		ReflectionTestUtils.setField(service, "uploadEnabled", true);
 		ReflectionTestUtils.setField(service, "masterDownloadEnabled", true);
@@ -172,5 +176,36 @@ class AutoSyncServiceTest {
 		service.scheduledMasterDownload();
 
 		verify(centralAuth, never()).getCentralSessionKey();
+	}
+
+	@Test
+	void uploadAlsoPushesDocumentsOnTheVanDisk() throws Exception {
+		when(upload.getDataToSyncToServer(403, "stoptb1", "SESSION-KEY", null)).thenReturn("Data successfully synced");
+		when(documents.pushPendingDocuments("SESSION-KEY")).thenReturn("No data to sync");
+
+		service.uploadOnce();
+
+		verify(documents).pushPendingDocuments("SESSION-KEY");
+		assertEquals("No data to sync", service.status().get("lastDocumentUploadResult"));
+	}
+
+	@Test
+	void documentPushFailureIsReportedButDoesNotStopInventoryDownload() throws Exception {
+		when(upload.getDataToSyncToServer(403, "stoptb1", "SESSION-KEY", null)).thenReturn("Data successfully synced");
+		when(documents.pushPendingDocuments("SESSION-KEY")).thenThrow(new RuntimeException("central down"));
+
+		service.uploadOnce();
+
+		verify(inventory).downloadTransactionalData(403, "SESSION-KEY", "datasync");
+		assertEquals("Document upload: central down", service.status().get("lastError"));
+	}
+
+	@Test
+	void noDocumentPushWithoutCentralConnection() throws Exception {
+		when(centralAuth.getCentralSessionKey()).thenReturn(null);
+
+		service.uploadOnce();
+
+		verify(documents, never()).pushPendingDocuments(any());
 	}
 }

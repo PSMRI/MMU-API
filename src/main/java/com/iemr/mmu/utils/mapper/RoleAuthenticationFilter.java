@@ -53,27 +53,23 @@ public class RoleAuthenticationFilter extends OncePerRequestFilter {
 
 			String jwtToken = jwtFromCookie != null ? jwtFromCookie : jwtFromHeader;
 			if(null == jwtToken || jwtToken.trim().isEmpty()) {
-				filterChain.doFilter(request, response);
-				return;
+				return; // the finally block passes the request on, once
 			}
 			Claims extractAllClaims = jwtUtil.extractAllClaims(jwtToken);
 			if(null == extractAllClaims) {
-				filterChain.doFilter(request, response);
-				return;
+				return; // the finally block passes the request on, once
 			}
 			Object userIdObj = extractAllClaims.get("userId");
 			String userId = userIdObj != null ? userIdObj.toString() : null;
 			if (null == userId || userId.trim().isEmpty()) {
-				filterChain.doFilter(request, response);
-				return;
+				return; // the finally block passes the request on, once
 			}
 			Long userIdLong;
 			try {
 				userIdLong=Long.valueOf(userId);
 			}catch (NumberFormatException ex) {
 				logger.warn("Invalid userId format: {}",userId);
-				filterChain.doFilter(request, response);
-				return;
+				return; // the finally block passes the request on, once
 			}
 			authRoles = redisService.getUserRoleFromCache(userIdLong);
 			if (authRoles == null || authRoles.isEmpty()) {
