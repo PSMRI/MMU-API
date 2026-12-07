@@ -23,6 +23,7 @@ package com.iemr.mmu.service.dataSyncActivity;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -56,6 +57,7 @@ public class ConsentEvidencePushClient {
 
 	private final RestTemplate restTemplate;
 
+	@Autowired
 	public ConsentEvidencePushClient(@Value("${consentEvidencePushUrl:}") String pushUrl,
 			@Value("${consentEvidencePush.timeoutMs:300000}") int timeoutMs) {
 		this(pushUrl, restTemplate(timeoutMs));

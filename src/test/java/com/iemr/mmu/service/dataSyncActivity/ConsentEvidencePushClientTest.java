@@ -31,6 +31,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
@@ -39,6 +40,16 @@ import org.springframework.web.client.RestTemplate;
 class ConsentEvidencePushClientTest {
 
 	private static final String URL = "http://localhost:8095/consentapi/consent/v1/sync/evidence/push";
+
+	@Test
+	void springCreatesTheClientWithAndWithoutSettings() {
+		try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+			context.register(ConsentEvidencePushClient.class);
+			context.refresh();
+			ConsentEvidencePushClient client = context.getBean(ConsentEvidencePushClient.class);
+			assertNull(client.pushAfterUpload("central-key", "jwt"));
+		}
+	}
 
 	@Test
 	void pushesWithTheLocalLoginAndTheCentralKey() {
