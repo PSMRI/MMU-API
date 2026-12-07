@@ -36,6 +36,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.ModelAttribute;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -50,6 +51,7 @@ import com.iemr.mmu.service.clinicaldocument.ChunkedUploadService;
 import com.iemr.mmu.service.clinicaldocument.ChunkedUploadService.StartRequest;
 import com.iemr.mmu.service.clinicaldocument.ClinicalDocumentService;
 import com.iemr.mmu.service.clinicaldocument.ClinicalDocumentService.DocumentContent;
+import com.iemr.mmu.service.clinicaldocument.ClinicalDocumentService.BulkUploadRequest;
 import com.iemr.mmu.service.clinicaldocument.ClinicalDocumentService.UploadRequest;
 import com.iemr.mmu.utils.response.OutputResponse;
 
@@ -159,13 +161,15 @@ public class ClinicalDocumentController {
 	@PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
 			produces = MediaType.APPLICATION_JSON_VALUE)
 	public String uploadDocuments(@RequestParam("files") List<MultipartFile> files,
-			@RequestParam Long beneficiaryID, @RequestParam(required = false) String documentType,
+			@RequestParam(required = false) Long beneficiaryID, @RequestParam(required = false) Long tokenId,
+			@RequestParam(required = false) String documentType,
 			@RequestParam(required = false) String bodyPart, @RequestParam(required = false) String clinicalNotes, @RequestParam Integer vanID,
 			@RequestParam(required = false) Integer parkingPlaceID, @RequestParam String createdBy) {
 		OutputResponse response = new OutputResponse();
 		try {
 			UploadRequest request = new UploadRequest();
 			request.beneficiaryID = beneficiaryID;
+			request.tokenId = tokenId;
 			request.documentType = documentType;
 			request.bodyPart = bodyPart;
 			request.clinicalNotes = clinicalNotes;
@@ -176,7 +180,27 @@ public class ClinicalDocumentController {
 		} catch (IllegalArgumentException e) {
 			response.setError(5000, e.getMessage());
 		} catch (Exception e) {
-			logger.error("Error uploading clinical documents for beneficiaryID=" + beneficiaryID, e);
+			logger.error("Error uploading clinical documents for beneficiaryID=" + beneficiaryID + ", tokenId=" + tokenId, e);
+			response.setError(5000, "Error uploading clinical documents");
+		}
+		return response.toString();
+	}
+
+	@Operation(summary = "Bulk upload: documents for several beneficiaries in one request, as multipart form-data "
+			+ "with one indexed item per beneficiary: uploads[0].tokenId (or uploads[0].beneficiaryID), "
+			+ "uploads[0].documentType, uploads[0].bodyPart, uploads[0].clinicalNotes and one or more "
+			+ "uploads[0].files; then uploads[1]..., plus vanID, parkingPlaceID and createdBy for all of them. "
+			+ "Each item is saved as one study with the same checks as /upload, and succeeds or fails on its own.")
+	@PostMapping(value = "/bulkUpload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+			produces = MediaType.APPLICATION_JSON_VALUE)
+	public String bulkUploadDocuments(@ModelAttribute BulkUploadRequest request) {
+		OutputResponse response = new OutputResponse();
+		try {
+			response.setResponse(GSON.toJson(clinicalDocumentService.bulkUpload(request)));
+		} catch (IllegalArgumentException e) {
+			response.setError(5000, e.getMessage());
+		} catch (Exception e) {
+			logger.error("Error in bulk upload of clinical documents", e);
 			response.setError(5000, "Error uploading clinical documents");
 		}
 		return response.toString();

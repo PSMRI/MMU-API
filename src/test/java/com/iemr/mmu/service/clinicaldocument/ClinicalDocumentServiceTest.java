@@ -28,6 +28,7 @@ import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
@@ -69,6 +70,7 @@ class ClinicalDocumentServiceTest {
 		ReflectionTestUtils.setField(service, "storageRoot", storageRoot.toString());
 		ReflectionTestUtils.setField(service, "maxFileSizeBytes", 5L * 1024 * 1024);
 		ReflectionTestUtils.setField(service, "maxFilesPerUpload", 5);
+		ReflectionTestUtils.setField(service, "maxFilesPerBulkUpload", 10);
 
 		Map<String, Object> ben = new HashMap<>();
 		ben.put("BeneficiaryRegID", BEN_REG_ID);
@@ -221,6 +223,18 @@ class ClinicalDocumentServiceTest {
 	}
 
 	@Test
+	void dicomWithAnotherPatientIdIsSavedWhileTheCheckIsOff() throws IOException {
+		Map<String, Object> response = service.uploadDocuments(request(),
+				List.of(new MockMultipartFile("files", "other.dcm", "application/dicom", dicomFor("999999999999"))));
+
+		assertEquals(1, response.get("succeeded"));
+		ArgumentCaptor<NewDocument> row = ArgumentCaptor.forClass(NewDocument.class);
+		verify(repository).insertDocument(row.capture());
+		assertEquals(BEN_ID_NUM, row.getValue().beneficiaryID, "stored against the request's beneficiary");
+	}
+
+	@Test
+	@Disabled("DICOM Patient ID check is commented out for now (2026-12-07); re-enable with the check")
 	void dicomWithPatientIdMismatchIsRejectedAndNotSaved() throws IOException {
 		byte[] dicom = dicomFor("999999999999");
 
@@ -241,6 +255,7 @@ class ClinicalDocumentServiceTest {
 	}
 
 	@Test
+	@Disabled("DICOM Patient ID check is commented out for now (2026-12-07); re-enable with the check")
 	void mismatchedDicomDoesNotBlockTheOtherFiles() throws IOException {
 		byte[] png = DicomUtilTest.image("png", BufferedImage.TYPE_BYTE_GRAY);
 		Map<String, Object> response = service.uploadDocuments(request(),
@@ -479,5 +494,183 @@ class ClinicalDocumentServiceTest {
 				new java.io.ByteArrayInputStream(Base64.getDecoder().decode(decrypted)))) {
 			return in.readAllBytes();
 		}
+	}
+
+	// ------------------------------------------------------------------ tokenId (tb_diagnostic_order.id)
+
+	private static Map<String, Object> orderRow(long id, Object beneficiaryId, String orderType, String externalOrderId) {
+		Map<String, Object> o = new HashMap<>();
+		o.put("id", id);
+		o.put("beneficiary_id", beneficiaryId);
+		o.put("order_type", orderType);
+		o.put("external_order_id", externalOrderId);
+		o.put("status", "EXPIRED");
+		return o;
+	}
+
+	private ClinicalDocumentService.UploadRequest tokenRequest(long tokenId) {
+		ClinicalDocumentService.UploadRequest r = request();
+		r.beneficiaryID = null;
+		r.tokenId = tokenId;
+		return r;
+	}
+
+	@Test
+	void tokenIdGivesTheBeneficiaryAndLinksFilesToThatOrderNotTheLatest() throws IOException {
+		when(repository.findOrderById(1926L))
+				.thenReturn(orderRow(1926L, BEN_ID_NUM, "XRAY_CHEST", BEN_ID + "-454016-XRAY_CHEST"));
+		byte[] png = DicomUtilTest.image("png", BufferedImage.TYPE_BYTE_GRAY);
+
+		Map<String, Object> response = service.uploadDocuments(tokenRequest(1926L),
+				List.of(new MockMultipartFile("files", "chest.png", "image/png", png)));
+
+		assertEquals(1, response.get("succeeded"));
+		assertEquals(1926L, response.get("tokenId"));
+		assertEquals(BEN_ID_NUM, response.get("beneficiaryID"));
+		assertEquals(BEN_ID + "-454016-XRAY_CHEST", response.get("externalOrderId"));
+		ArgumentCaptor<NewDocument> row = ArgumentCaptor.forClass(NewDocument.class);
+		verify(repository).insertDocument(row.capture());
+		assertEquals(BEN_ID_NUM, row.getValue().beneficiaryID, "stored against the order's Beneficiary ID");
+		assertEquals(BEN_ID + "-454016-XRAY_CHEST", row.getValue().externalOrderId, "linked to the token's order");
+		verify(repository, never()).findLatestOrder(any(), any());
+	}
+
+	@Test
+	void unknownTokenIdIsRejected() {
+		when(repository.findOrderById(999L)).thenReturn(null);
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+				() -> service.uploadDocuments(tokenRequest(999L), List.of()));
+		assertEquals("Invalid tokenId: 999", e.getMessage());
+		verify(repository, never()).insertDocument(any());
+	}
+
+	@Test
+	void tokenOfAnotherTestTypeIsRejectedForAnXrayUpload() {
+		when(repository.findOrderById(1930L)).thenReturn(orderRow(1930L, BEN_ID_NUM, "MTB", BEN_ID + "-1-MTB"));
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+				() -> service.uploadDocuments(tokenRequest(1930L), List.of()));
+		assertEquals("tokenId 1930 is a MTB order, not XRAY_CHEST", e.getMessage());
+	}
+
+	@Test
+	void beneficiaryIdThatDoesNotMatchTheTokenIsRejected() {
+		when(repository.findOrderById(1926L))
+				.thenReturn(orderRow(1926L, 111111111111L, "XRAY_CHEST", "111111111111-1-XRAY_CHEST"));
+		ClinicalDocumentService.UploadRequest r = tokenRequest(1926L);
+		r.beneficiaryID = BEN_ID_NUM;
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+				() -> service.uploadDocuments(r, List.of()));
+		assertEquals("tokenId 1926 belongs to beneficiaryID 111111111111, not " + BEN_ID_NUM, e.getMessage());
+	}
+
+	// ------------------------------------------------------------------ bulk upload
+
+	private static ClinicalDocumentService.BulkItem item(Long tokenId, Long beneficiaryID, MultipartFile... files) {
+		ClinicalDocumentService.BulkItem i = new ClinicalDocumentService.BulkItem();
+		i.setTokenId(tokenId);
+		i.setBeneficiaryID(beneficiaryID);
+		i.setDocumentType("XRAY");
+		i.setBodyPart("Chest PA");
+		i.setFiles(files.length == 0 ? null : List.of(files));
+		return i;
+	}
+
+	private static ClinicalDocumentService.BulkUploadRequest bulk(ClinicalDocumentService.BulkItem... items) {
+		ClinicalDocumentService.BulkUploadRequest r = new ClinicalDocumentService.BulkUploadRequest();
+		r.setUploads(List.of(items));
+		r.setVanID(409);
+		r.setCreatedBy("labtech1");
+		return r;
+	}
+
+	private static MultipartFile png(String name) throws IOException {
+		return new MockMultipartFile("files", name, "image/png", DicomUtilTest.image("png", BufferedImage.TYPE_BYTE_GRAY));
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	void bulkUploadSavesEachBeneficiaryWithItsOwnFiles() throws IOException {
+		long otherBen = 111111111111L;
+		Map<String, Object> other = new HashMap<>();
+		other.put("BeneficiaryRegID", 777L);
+		other.put("BeneficiaryID", String.valueOf(otherBen));
+		other.put("FirstName", "Asha");
+		other.put("Gender", "Female");
+		when(repository.findBeneficiary(otherBen)).thenReturn(other);
+		when(repository.findOrderById(1926L))
+				.thenReturn(orderRow(1926L, BEN_ID_NUM, "XRAY_CHEST", BEN_ID + "-454016-XRAY_CHEST"));
+		when(repository.findOrderById(1925L))
+				.thenReturn(orderRow(1925L, otherBen, "XRAY_CHEST", otherBen + "-377132-XRAY_CHEST"));
+
+		Map<String, Object> response = service.bulkUpload(
+				bulk(item(1926L, null, png("a.png"), png("b.png")), item(1925L, null, png("c.png"))));
+
+		assertEquals(2, response.get("totalItems"));
+		assertEquals(3, response.get("totalFiles"));
+		assertEquals(3, response.get("succeeded"));
+		assertEquals(0, response.get("failed"));
+		List<Map<String, Object>> results = (List<Map<String, Object>>) response.get("results");
+		assertEquals(0, results.get(0).get("index"));
+		assertEquals(BEN_ID_NUM, results.get(0).get("beneficiaryID"));
+		assertEquals(2, results.get(0).get("succeeded"));
+		assertEquals(1, results.get(1).get("index"));
+		assertEquals(otherBen, results.get(1).get("beneficiaryID"));
+
+		ArgumentCaptor<NewDocument> rows = ArgumentCaptor.forClass(NewDocument.class);
+		verify(repository, times(3)).insertDocument(rows.capture());
+		assertEquals(BEN_ID_NUM, rows.getAllValues().get(0).beneficiaryID);
+		assertEquals(BEN_ID_NUM, rows.getAllValues().get(1).beneficiaryID);
+		assertEquals(otherBen, rows.getAllValues().get(2).beneficiaryID);
+		assertEquals(otherBen + "-377132-XRAY_CHEST", rows.getAllValues().get(2).externalOrderId);
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	void bulkUploadBadTokenFailsOnlyItsOwnFiles() throws IOException {
+		when(repository.findOrderById(1926L))
+				.thenReturn(orderRow(1926L, BEN_ID_NUM, "XRAY_CHEST", BEN_ID + "-454016-XRAY_CHEST"));
+		when(repository.findOrderById(999L)).thenReturn(null);
+
+		Map<String, Object> response = service.bulkUpload(
+				bulk(item(999L, null, png("bad.png")), item(1926L, null, png("good.png"))));
+
+		assertEquals(1, response.get("succeeded"));
+		assertEquals(1, response.get("failed"));
+		List<Map<String, Object>> results = (List<Map<String, Object>>) response.get("results");
+		assertEquals("Invalid tokenId: 999", results.get(0).get("error"));
+		assertEquals(1, results.get(1).get("succeeded"));
+		verify(repository, times(1)).insertDocument(any());
+	}
+
+	@Test
+	void bulkUploadItemWithoutFilesIsRejected() throws IOException {
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+				() -> service.bulkUpload(bulk(item(1926L, null, png("a.png")), item(1925L, null))));
+		assertEquals("uploads[1] needs at least one file", e.getMessage());
+		verify(repository, never()).insertDocument(any());
+	}
+
+	@Test
+	void bulkUploadItemWithoutTokenOrBeneficiaryIsRejected() throws IOException {
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+				() -> service.bulkUpload(bulk(item(null, null, png("a.png")))));
+		assertEquals("uploads[0] needs a tokenId or beneficiaryID", e.getMessage());
+	}
+
+	@Test
+	void bulkUploadOverTheFileLimitIsRejected() throws IOException {
+		ReflectionTestUtils.setField(service, "maxFilesPerBulkUpload", 2);
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+				() -> service.bulkUpload(bulk(item(1926L, null, png("a.png"), png("b.png")), item(1925L, null, png("c.png")))));
+		assertEquals("At most 2 files can be uploaded in one bulk upload", e.getMessage());
+	}
+
+	@Test
+	void neitherTokenIdNorBeneficiaryIdIsRejected() {
+		ClinicalDocumentService.UploadRequest r = request();
+		r.beneficiaryID = null;
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+				() -> service.uploadDocuments(r, List.of()));
+		assertEquals("tokenId or beneficiaryID is required", e.getMessage());
 	}
 }

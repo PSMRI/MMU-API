@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
@@ -234,6 +235,7 @@ class ChunkedUploadServiceTest {
 	}
 
 	@Test
+	@Disabled("DICOM Patient ID check is commented out for now (2026-12-07); re-enable with the check")
 	void dicomWithAnotherPatientIdIsRejectedAndNotSaved() throws Exception {
 		DicomUtil.StudyInfo other = new DicomUtil.StudyInfo("999999999999", "X^Y", null, "", null, null, "", null,
 				DicomUtil.newUid(), DicomUtil.newUid(), null);

@@ -92,6 +92,9 @@ public class ClinicalDocumentService {
 	@Value("${clinical.documents.max-files-per-upload:20}")
 	private int maxFilesPerUpload;
 
+	@Value("${clinical.documents.max-files-per-bulk-upload:100}")
+	private int maxFilesPerBulkUpload;
+
 	@Autowired
 	private ClinicalDocumentRepository repository;
 
@@ -103,12 +106,40 @@ public class ClinicalDocumentService {
 	 */
 	public static final class UploadRequest {
 		public Long beneficiaryID; // public 12-digit Beneficiary ID
+		// tb_diagnostic_order.id shown in the app as tokenId; when sent, the Beneficiary ID and the
+		// linked order are taken from that order row (beneficiaryID may then be left out)
+		public Long tokenId;
 		public String documentType;
 		public String bodyPart;
 		public String clinicalNotes;
 		public Integer vanID;
 		public Integer parkingPlaceID;
 		public String createdBy;
+	}
+
+	/***
+	 * @purpose One beneficiary of a bulk upload with their own files, sent as indexed form-data keys
+	 *          (uploads[0].tokenId, uploads[0].files, ...). Getters/setters so Spring can bind it.
+	 */
+	@lombok.Data
+	public static class BulkItem {
+		private Long tokenId; // tb_diagnostic_order.id shown in the app
+		private Long beneficiaryID; // 12-digit Beneficiary ID, when no tokenId is sent
+		private String documentType;
+		private String bodyPart;
+		private String clinicalNotes;
+		private List<MultipartFile> files;
+	}
+
+	/***
+	 * @purpose Bulk upload request: one item per beneficiary, plus the fields shared by all of them.
+	 */
+	@lombok.Data
+	public static class BulkUploadRequest {
+		private List<BulkItem> uploads;
+		private Integer vanID;
+		private Integer parkingPlaceID;
+		private String createdBy;
 	}
 
 	/***
@@ -175,6 +206,98 @@ public class ClinicalDocumentService {
 	}
 
 	/***
+	 * @purpose Uploads files for several beneficiaries in one request: one item per beneficiary
+	 *          (uploads[i].tokenId or uploads[i].beneficiaryID, optional documentType / bodyPart /
+	 *          clinicalNotes, and uploads[i].files). Each item goes through {@link #uploadDocuments}, so
+	 *          it becomes one DICOM study with the same checks and storage as a single upload, and
+	 *          succeeds or fails on its own: an unknown tokenId fails only that item's files.
+	 * @return totals plus one result per item (the single-upload response, or its error)
+	 */
+	public Map<String, Object> bulkUpload(BulkUploadRequest request) {
+		cryptoUtil.checkCanEncrypt(); // a server set-up problem fails the whole request, not each item
+		if (request == null || request.getUploads() == null || request.getUploads().isEmpty()) {
+			throw new IllegalArgumentException("At least one item is required in uploads");
+		}
+		if (request.getVanID() == null) {
+			throw new IllegalArgumentException("vanID is required");
+		}
+		if (request.getCreatedBy() == null || request.getCreatedBy().isBlank()) {
+			throw new IllegalArgumentException("createdBy is required");
+		}
+		List<BulkItem> items = request.getUploads();
+		int totalFiles = 0;
+		for (int i = 0; i < items.size(); i++) {
+			BulkItem item = items.get(i);
+			if (item == null) {
+				throw new IllegalArgumentException("uploads[" + i + "] is missing");
+			}
+			if (item.getTokenId() == null && item.getBeneficiaryID() == null) {
+				throw new IllegalArgumentException("uploads[" + i + "] needs a tokenId or beneficiaryID");
+			}
+			if (item.getFiles() == null || item.getFiles().isEmpty()) {
+				throw new IllegalArgumentException("uploads[" + i + "] needs at least one file");
+			}
+			totalFiles += item.getFiles().size();
+		}
+		if (totalFiles > maxFilesPerBulkUpload) {
+			throw new IllegalArgumentException(
+					"At most " + maxFilesPerBulkUpload + " files can be uploaded in one bulk upload");
+		}
+
+		List<Map<String, Object>> results = new ArrayList<>();
+		int succeeded = 0;
+		int failed = 0;
+		for (int i = 0; i < items.size(); i++) {
+			BulkItem item = items.get(i);
+			UploadRequest single = new UploadRequest();
+			single.tokenId = item.getTokenId();
+			single.beneficiaryID = item.getBeneficiaryID();
+			single.documentType = item.getDocumentType();
+			single.bodyPart = item.getBodyPart();
+			single.clinicalNotes = item.getClinicalNotes();
+			single.vanID = request.getVanID();
+			single.parkingPlaceID = request.getParkingPlaceID();
+			single.createdBy = request.getCreatedBy();
+
+			Map<String, Object> result;
+			try {
+				result = uploadDocuments(single, item.getFiles());
+				succeeded += (Integer) result.get("succeeded");
+				failed += (Integer) result.get("failed");
+			} catch (IllegalArgumentException e) {
+				// Request-level problem for this beneficiary only (unknown tokenId, too many files, ...).
+				logger.warn("Bulk upload item {} rejected (tokenId={}, beneficiaryID={}): {}", i, item.getTokenId(),
+						item.getBeneficiaryID(), e.getMessage());
+				result = new LinkedHashMap<>();
+				result.put("tokenId", item.getTokenId());
+				result.put("beneficiaryID", single.beneficiaryID);
+				result.put("error", e.getMessage());
+				result.put("totalFiles", item.getFiles().size());
+				result.put("succeeded", 0);
+				result.put("failed", item.getFiles().size());
+				List<Map<String, Object>> fileResults = new ArrayList<>();
+				for (MultipartFile f : item.getFiles()) {
+					fileResults.add(failure(cleanFileName(f.getOriginalFilename()), e.getMessage()));
+				}
+				result.put("files", fileResults);
+				failed += item.getFiles().size();
+			}
+			Map<String, Object> withIndex = new LinkedHashMap<>();
+			withIndex.put("index", i);
+			withIndex.putAll(result);
+			results.add(withIndex);
+		}
+
+		Map<String, Object> response = new LinkedHashMap<>();
+		response.put("totalItems", items.size());
+		response.put("totalFiles", totalFiles);
+		response.put("succeeded", succeeded);
+		response.put("failed", failed);
+		response.put("results", results);
+		return response;
+	}
+
+	/***
 	 * @purpose Everything one upload batch shares: the beneficiary, the linked order and the
 	 *          DICOM study all of its files belong to.
 	 */
@@ -190,6 +313,7 @@ public class ClinicalDocumentService {
 
 		Map<String, Object> summary() {
 			Map<String, Object> response = new LinkedHashMap<>();
+			response.put("tokenId", request.tokenId);
 			response.put("beneficiaryID", request.beneficiaryID);
 			response.put("beneficiaryRegID", beneficiary.get("BeneficiaryRegID"));
 			response.put("documentType", documentType);
@@ -217,12 +341,19 @@ public class ClinicalDocumentService {
 		ctx.beneficiary = beneficiary;
 		ctx.beneficiaryID = request.beneficiaryID.toString();
 		ctx.documentType = normaliseDocumentType(request.documentType);
-		// Link every file of this upload to the beneficiary's latest order of the matching type
+		// Link every file of this upload to an order of the matching type: the order the tokenId
+		// names when one was sent, otherwise the beneficiary's latest order of that type
 		// (e.g. XRAY -> latest XRAY_CHEST order). No order: the files are saved unlinked.
 		ctx.orderType = orderTypeFor(ctx.documentType);
-		Map<String, Object> order = ctx.orderType != null
-				? repository.findLatestOrder(request.beneficiaryID, ctx.orderType)
-				: null;
+		Map<String, Object> order;
+		if (request.tokenId != null) {
+			order = tokenOrder(request.tokenId, ctx.orderType);
+			if (ctx.orderType == null && order.get("order_type") != null) {
+				ctx.orderType = order.get("order_type").toString(); // no documentType sent: the token's order decides
+			}
+		} else {
+			order = ctx.orderType != null ? repository.findLatestOrder(request.beneficiaryID, ctx.orderType) : null;
+		}
 		ctx.externalOrderId = order != null ? (String) order.get("external_order_id") : null;
 		ctx.orderStatus = order != null ? order.get("status") : null;
 
@@ -255,8 +386,11 @@ public class ClinicalDocumentService {
 	}
 
 	void validateRequest(UploadRequest request) {
+		if (request != null && request.tokenId != null) {
+			resolveTokenId(request);
+		}
 		if (request == null || request.beneficiaryID == null) {
-			throw new IllegalArgumentException("beneficiaryID is required");
+			throw new IllegalArgumentException("tokenId or beneficiaryID is required");
 		}
 		if (request.vanID == null) {
 			throw new IllegalArgumentException("vanID is required");
@@ -264,6 +398,43 @@ public class ClinicalDocumentService {
 		if (request.createdBy == null || request.createdBy.isBlank()) {
 			throw new IllegalArgumentException("createdBy is required");
 		}
+	}
+
+	/***
+	 * @purpose Fills request.beneficiaryID from the order the tokenId names (tb_diagnostic_order.id),
+	 *          so the rest of the upload runs on the Beneficiary ID as before. Rejects a tokenId with
+	 *          no order, an order with no beneficiary, and a beneficiaryID sent alongside that is not
+	 *          the order's.
+	 */
+	void resolveTokenId(UploadRequest request) {
+		Map<String, Object> order = tokenOrder(request.tokenId, orderTypeFor(normaliseDocumentType(request.documentType)));
+		Object benId = order.get("beneficiary_id");
+		if (benId == null) {
+			throw new IllegalArgumentException("tokenId " + request.tokenId + " has no beneficiary");
+		}
+		Long orderBeneficiaryID = ((Number) benId).longValue();
+		if (request.beneficiaryID != null && !request.beneficiaryID.equals(orderBeneficiaryID)) {
+			throw new IllegalArgumentException("tokenId " + request.tokenId + " belongs to beneficiaryID "
+					+ orderBeneficiaryID + ", not " + request.beneficiaryID);
+		}
+		request.beneficiaryID = orderBeneficiaryID;
+	}
+
+	/***
+	 * @return the order the tokenId names; throws when there is none or when its order type is not
+	 *         the one this document type belongs to (e.g. a TrueNat token on an X-ray upload).
+	 */
+	private Map<String, Object> tokenOrder(Long tokenId, String expectedOrderType) {
+		Map<String, Object> order = repository.findOrderById(tokenId);
+		if (order == null) {
+			throw new IllegalArgumentException("Invalid tokenId: " + tokenId);
+		}
+		Object orderType = order.get("order_type");
+		if (expectedOrderType != null && orderType != null && !expectedOrderType.equals(orderType.toString())) {
+			throw new IllegalArgumentException("tokenId " + tokenId + " is a " + orderType + " order, not "
+					+ expectedOrderType);
+		}
+		return order;
 	}
 
 	void validateFileCount(int count) {
@@ -363,15 +534,17 @@ public class ClinicalDocumentService {
 		case DICOM:
 			// Strict check (product decision 2026-11-26): a DICOM whose Patient ID is not the
 			// selected Beneficiary ID is rejected before anything is written to disk or the DB.
-			String patientId = DicomUtil.readPatientId(original);
-			if (patientId == null || patientId.isBlank()) {
-				throw new IllegalArgumentException("DICOM Patient ID could not be read, so it cannot be matched with "
-						+ "Beneficiary ID '" + beneficiaryID + "'; file not saved");
-			}
-			if (!patientId.trim().equals(beneficiaryID)) {
-				throw new IllegalArgumentException("DICOM Patient ID '" + patientId.trim()
-						+ "' does not match Beneficiary ID '" + beneficiaryID + "'; file not saved");
-			}
+			// Disabled for now (2026-12-07): uploads are linked by tokenId, and the X-ray machines'
+			// DICOM Patient IDs do not carry the Beneficiary ID yet. Uncomment to enforce it again.
+			// String patientId = DicomUtil.readPatientId(original);
+			// if (patientId == null || patientId.isBlank()) {
+			// 	throw new IllegalArgumentException("DICOM Patient ID could not be read, so it cannot be matched with "
+			// 			+ "Beneficiary ID '" + beneficiaryID + "'; file not saved");
+			// }
+			// if (!patientId.trim().equals(beneficiaryID)) {
+			// 	throw new IllegalArgumentException("DICOM Patient ID '" + patientId.trim()
+			// 			+ "' does not match Beneficiary ID '" + beneficiaryID + "'; file not saved");
+			// }
 			stored = original;
 			contentType = DicomUtil.DICOM_CONTENT_TYPE;
 			break;
