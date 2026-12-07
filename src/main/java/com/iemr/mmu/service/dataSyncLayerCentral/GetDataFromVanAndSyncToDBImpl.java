@@ -530,103 +530,111 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
     boolean insertSuccess = true;
     boolean updateSuccess = true;
 
-    // Process INSERT operations
-    if (!syncDataListInsert.isEmpty()) {
-        String queryInsert = getQueryToInsertDataToServerDB(schemaName, syncTableName, serverColumns);
+    // Inserts then updates, except for the consent tables (updatesFirst): a van that supersedes a decision
+    // sends the old row's update (no longer current) and the new current row in the same run; applying the
+    // update first keeps the "one current decision per patient and purpose" unique key satisfied.
+    for (boolean insertPhase : updatesFirst(syncTableName) ? new boolean[] { false, true }
+            : new boolean[] { true, false }) {
+    if (insertPhase) {
+        // Process INSERT operations
+        if (!syncDataListInsert.isEmpty()) {
+            String queryInsert = getQueryToInsertDataToServerDB(schemaName, syncTableName, serverColumns);
 
-        try {
-            int[] insertResults = dataSyncRepositoryCentral.syncDataToCentralDB(schemaName, syncTableName,
-                    serverColumns, queryInsert, syncDataListInsert);
+            try {
+                int[] insertResults = dataSyncRepositoryCentral.syncDataToCentralDB(schemaName, syncTableName,
+                        serverColumns, queryInsert, syncDataListInsert);
 
-            for (Map.Entry<Integer, Integer> entry : insertIndexMap.entrySet()) {
-                int syncResultIndex = entry.getKey();
-                int insertListIndex = entry.getValue();
+                for (Map.Entry<Integer, Integer> entry : insertIndexMap.entrySet()) {
+                    int syncResultIndex = entry.getKey();
+                    int insertListIndex = entry.getValue();
 
-                boolean success = insertListIndex < insertResults.length && insertResults[insertListIndex] > 0;
+                    boolean success = insertListIndex < insertResults.length && insertResults[insertListIndex] > 0;
 
-                if (!success) {
-                    String failedVanSerialNo = getVanSerialNo(syncDataListInsert.get(insertListIndex),
-                            vanSerialIndex, syncResults.get(syncResultIndex));
-                    String conciseReason = "Insert failed (code: " +
-                            (insertListIndex < insertResults.length ? insertResults[insertListIndex] : "unknown") + ")";
-                    syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName, failedVanSerialNo,
-                            syncUploadDataDigester.getSyncedBy(), false, conciseReason));
-                    insertSuccess = false;
-                    overallSuccess = false;
-                } else {
-                    syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName,
-                            syncResults.get(syncResultIndex).getVanSerialNo(),
-                            syncUploadDataDigester.getSyncedBy(), true, null));
+                    if (!success) {
+                        String failedVanSerialNo = getVanSerialNo(syncDataListInsert.get(insertListIndex),
+                                vanSerialIndex, syncResults.get(syncResultIndex));
+                        String conciseReason = "Insert failed (code: " +
+                                (insertListIndex < insertResults.length ? insertResults[insertListIndex] : "unknown") + ")";
+                        syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName, failedVanSerialNo,
+                                syncUploadDataDigester.getSyncedBy(), false, conciseReason));
+                        insertSuccess = false;
+                        overallSuccess = false;
+                    } else {
+                        syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName,
+                                syncResults.get(syncResultIndex).getVanSerialNo(),
+                                syncUploadDataDigester.getSyncedBy(), true, null));
+                    }
                 }
-            }
 
-        } catch (Exception e) {
-            String mainErrorReason = extractMainErrorReason(e);
-            logger.info("Batch insert failed for table {}: {}", syncTableName, mainErrorReason, e);
+            } catch (Exception e) {
+                String mainErrorReason = extractMainErrorReason(e);
+                logger.info("Batch insert failed for table {}: {}", syncTableName, mainErrorReason, e);
             
-            // Mark ALL inserts as failed
-            for (Map.Entry<Integer, Integer> entry : insertIndexMap.entrySet()) {
-                int syncResultIndex = entry.getKey();
-                int insertListIndex = entry.getValue();
-                String vanSerialNo = getVanSerialNo(syncDataListInsert.get(insertListIndex), vanSerialIndex,
-                        syncResults.get(syncResultIndex));
-                syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName, vanSerialNo,
-                        syncUploadDataDigester.getSyncedBy(), false, "INSERT: " + mainErrorReason));
+                // Mark ALL inserts as failed
+                for (Map.Entry<Integer, Integer> entry : insertIndexMap.entrySet()) {
+                    int syncResultIndex = entry.getKey();
+                    int insertListIndex = entry.getValue();
+                    String vanSerialNo = getVanSerialNo(syncDataListInsert.get(insertListIndex), vanSerialIndex,
+                            syncResults.get(syncResultIndex));
+                    syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName, vanSerialNo,
+                            syncUploadDataDigester.getSyncedBy(), false, "INSERT: " + mainErrorReason));
+                }
+                insertSuccess = false;
+                overallSuccess = false;
             }
-            insertSuccess = false;
-            overallSuccess = false;
+        }
+    } else {
+        // Process UPDATE operations
+        if (!syncDataListUpdate.isEmpty()) {
+            String queryUpdate = getQueryToUpdateDataToServerDB(schemaName, serverColumns, syncTableName);
+
+            try {
+                int[] updateResults = dataSyncRepositoryCentral.syncDataToCentralDB(schemaName, syncTableName,
+                        serverColumns, queryUpdate, syncDataListUpdate);
+                for (Map.Entry<Integer, Integer> entry : updateIndexMap.entrySet()) {
+                    int syncResultIndex = entry.getKey();
+                    int updateListIndex = entry.getValue();
+
+                    boolean success = updateListIndex < updateResults.length && updateResults[updateListIndex] > 0;
+                    if (!success) {
+                            Object[] failedParams = syncDataListUpdate.get(updateListIndex);
+ 
+        logger.info("No rows updated for {}. Query: {} | Params: {}",
+                syncTableName, queryUpdate, Arrays.toString(failedParams));
+ 
+        String failedVanSerialNo = getVanSerialNo(failedParams, vanSerialIndex,
+                syncResults.get(syncResultIndex));
+        String conciseReason = "No matching row (0 rows updated)";
+
+                        syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName, failedVanSerialNo,
+                                syncUploadDataDigester.getSyncedBy(), false, conciseReason));
+                        updateSuccess = false;
+                        overallSuccess = false;
+                    } else {
+                        syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName,
+                                syncResults.get(syncResultIndex).getVanSerialNo(),
+                                syncUploadDataDigester.getSyncedBy(), true, null));
+                    }
+                }
+
+            } catch (Exception e) {
+                String mainErrorReason = extractMainErrorReason(e);
+                logger.info("Batch update failed for table {}: {}", syncTableName, mainErrorReason, e);
+            
+                // Mark ALL updates as failed
+                for (Map.Entry<Integer, Integer> entry : updateIndexMap.entrySet()) {
+                    int syncResultIndex = entry.getKey();
+                    int updateListIndex = entry.getValue();
+                    String vanSerialNo = getVanSerialNo(syncDataListUpdate.get(updateListIndex), vanSerialIndex,
+                            syncResults.get(syncResultIndex));
+                    syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName, vanSerialNo,
+                            syncUploadDataDigester.getSyncedBy(), false, "UPDATE: " + mainErrorReason));
+                }
+                updateSuccess = false;
+                overallSuccess = false;
+            }
         }
     }
-
-    // Process UPDATE operations
-    if (!syncDataListUpdate.isEmpty()) {
-        String queryUpdate = getQueryToUpdateDataToServerDB(schemaName, serverColumns, syncTableName);
-
-        try {
-            int[] updateResults = dataSyncRepositoryCentral.syncDataToCentralDB(schemaName, syncTableName,
-                    serverColumns, queryUpdate, syncDataListUpdate);
-            for (Map.Entry<Integer, Integer> entry : updateIndexMap.entrySet()) {
-                int syncResultIndex = entry.getKey();
-                int updateListIndex = entry.getValue();
-
-                boolean success = updateListIndex < updateResults.length && updateResults[updateListIndex] > 0;
-                if (!success) {
-                        Object[] failedParams = syncDataListUpdate.get(updateListIndex);
- 
-    logger.info("No rows updated for {}. Query: {} | Params: {}",
-            syncTableName, queryUpdate, Arrays.toString(failedParams));
- 
-    String failedVanSerialNo = getVanSerialNo(failedParams, vanSerialIndex,
-            syncResults.get(syncResultIndex));
-    String conciseReason = "No matching row (0 rows updated)";
-
-                    syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName, failedVanSerialNo,
-                            syncUploadDataDigester.getSyncedBy(), false, conciseReason));
-                    updateSuccess = false;
-                    overallSuccess = false;
-                } else {
-                    syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName,
-                            syncResults.get(syncResultIndex).getVanSerialNo(),
-                            syncUploadDataDigester.getSyncedBy(), true, null));
-                }
-            }
-
-        } catch (Exception e) {
-            String mainErrorReason = extractMainErrorReason(e);
-            logger.info("Batch update failed for table {}: {}", syncTableName, mainErrorReason, e);
-            
-            // Mark ALL updates as failed
-            for (Map.Entry<Integer, Integer> entry : updateIndexMap.entrySet()) {
-                int syncResultIndex = entry.getKey();
-                int updateListIndex = entry.getValue();
-                String vanSerialNo = getVanSerialNo(syncDataListUpdate.get(updateListIndex), vanSerialIndex,
-                        syncResults.get(syncResultIndex));
-                syncResults.set(syncResultIndex, new SyncResult(schemaName, syncTableName, vanSerialNo,
-                        syncUploadDataDigester.getSyncedBy(), false, "UPDATE: " + mainErrorReason));
-            }
-            updateSuccess = false;
-            overallSuccess = false;
-        }
     }
 
     logger.info("Sync results for table {}: {}", syncTableName, syncResults);
@@ -636,6 +644,15 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
     return overallSuccess;
 }
    
+    /**
+     * Consent manager tables (cm_, Consent-API feature 011) apply updates before inserts: the van's supersede step
+     * turns the previous decision off (an update) and adds the new current one (an insert); in the default order the
+     * insert would hit the unique key on the current decision. Other tables keep inserts first.
+     */
+    static boolean updatesFirst(String tableName) {
+        return tableName != null && tableName.startsWith("cm_");
+    }
+
     /**
      * m_synctabledetail maps van columns to server columns by position: the van's own ID (VanAutoIncColumnName,
      * e.g. BenVisitID, ItemStockEntryID) sits where the server list has VanSerialNo. Records are filled by name, so
