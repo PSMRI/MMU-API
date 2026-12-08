@@ -98,6 +98,20 @@ public class ClinicalDocumentRepository {
 		return rows.isEmpty() ? null : rows.get(0);
 	}
 
+	/***
+	 * @return the non-deleted diagnostic order with this primary key (id, beneficiary_id,
+	 *         order_type, external_order_id, status), or null. The app shows this id as the
+	 *         beneficiary's tokenId (FLW-API getBeneficiaryData), and the uploader receives it
+	 *         instead of the Beneficiary ID.
+	 */
+	public Map<String, Object> findOrderById(Long orderId) {
+		List<Map<String, Object>> rows = getJdbcTemplate().queryForList(
+				"SELECT id, beneficiary_id, order_type, external_order_id, status FROM db_iemr.tb_diagnostic_order "
+						+ "WHERE id = ? AND (deleted IS NULL OR deleted = 0)",
+				orderId);
+		return rows.isEmpty() ? null : rows.get(0);
+	}
+
 	// ------------------------------------------------------------------ documents
 
 	public static final class NewDocument {

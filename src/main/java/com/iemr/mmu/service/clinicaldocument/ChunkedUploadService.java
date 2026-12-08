@@ -125,7 +125,8 @@ public class ChunkedUploadService {
 
 	/** Body of POST /clinicalDocument/upload/start. */
 	public static final class StartRequest {
-		public Long beneficiaryID;
+		public Long beneficiaryID; // optional when tokenId is sent
+		public Long tokenId; // tb_diagnostic_order.id shown in the app; gives the beneficiary and the order
 		public String documentType;
 		public String bodyPart;
 		public String clinicalNotes;
@@ -176,6 +177,7 @@ public class ChunkedUploadService {
 		}
 		UploadRequest request = new UploadRequest();
 		request.beneficiaryID = body.beneficiaryID;
+		request.tokenId = body.tokenId;
 		request.documentType = body.documentType;
 		request.bodyPart = body.bodyPart;
 		request.clinicalNotes = body.clinicalNotes;
