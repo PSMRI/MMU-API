@@ -47,6 +47,16 @@ class ClinicalAssessmentServiceTest {
 	}
 
 	@Test
+	void parse_withoutVillage_listsAllVillages() {
+		SearchCriteria c = service.parseCriteria("{}");
+		assertNull(c.villageID());
+		assertEquals(1, c.pageNo());
+		assertEquals(ClinicalAssessmentService.DEFAULT_PAGE_SIZE, c.pageSize());
+		assertNull(service.parseCriteria("{\"villageID\": null, \"pageNo\": 2}").villageID());
+		assertNull(service.parseCriteria("{\"villageID\": \"\"}").villageID());
+	}
+
+	@Test
 	void parse_allFilters_acceptsNumbersAsStrings() {
 		SearchCriteria c = service.parseCriteria("{\"villageID\": \"101\", \"beneficiaryID\": \"123456789012\", "
 				+ "\"beneficiaryRegID\": 55, \"beneficiaryName\": \"  Ram \", \"pageNo\": 2, \"pageSize\": 10}");
@@ -87,8 +97,9 @@ class ClinicalAssessmentServiceTest {
 	void parse_rejectsInvalidInput() {
 		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria(null));
 		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria("not json"));
-		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria("{}"));
+		// villageID is optional, but when sent it must be a valid positive number
 		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria("{\"villageID\": 0}"));
+		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria("{\"villageID\": -5}"));
 		assertThrows(IllegalArgumentException.class, () -> service.parseCriteria("{\"villageID\": \"abc\"}"));
 		assertThrows(IllegalArgumentException.class,
 				() -> service.parseCriteria("{\"villageID\": 1, \"beneficiaryID\": \"12x\"}"));

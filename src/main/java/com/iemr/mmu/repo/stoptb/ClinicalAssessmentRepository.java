@@ -105,7 +105,7 @@ public class ClinicalAssessmentRepository {
 			String orderType) {
 	}
 
-	/** Filters for one search. Only villageID is required; the rest narrow it down. */
+	/** Filters for one search. All optional: no filter lists every beneficiary; each one given narrows it down. */
 	public record SearchCriteria(Integer villageID, Long beneficiaryID, Long beneficiaryRegID, String beneficiaryName,
 			int pageNo, int pageSize) {
 	}
@@ -160,7 +160,7 @@ public class ClinicalAssessmentRepository {
 				+ "('no','na','n/a','nil','null','[]','{}') AND LOWER(TRIM(" + column + ")) NOT LIKE 'none%')";
 	}
 
-	// Placeholders in order: [1] villageID, [2][3] beneficiaryID, [4][5] beneficiaryRegID, [6][7] name pattern.
+	// Placeholders in order: [1][2] villageID, [3][4] beneficiaryID, [5][6] beneficiaryRegID, [7][8] name pattern.
 	private static final String LISTED_BENEFICIARIES = "SELECT * FROM ( "
 			+ "SELECT "
 			+ "  f.beneficiary_reg_id AS benRegId, "
@@ -197,7 +197,7 @@ public class ClinicalAssessmentRepository {
 			+ "FROM i_ben_flow_outreach f "
 			// latest flow row per beneficiary within the village (one row per visit otherwise)
 			+ "JOIN (SELECT MAX(x.ben_flow_id) AS ben_flow_id FROM i_ben_flow_outreach x "
-			+ "      WHERE x.villageID = ? AND COALESCE(x.deleted, 0) = 0 AND x.beneficiary_reg_id IS NOT NULL "
+			+ "      WHERE (? IS NULL OR x.villageID = ?) AND COALESCE(x.deleted, 0) = 0 AND x.beneficiary_reg_id IS NOT NULL "
 			+ "        AND (? IS NULL OR x.beneficiary_id = ?) "
 			+ "        AND (? IS NULL OR x.beneficiary_reg_id = ?) "
 			+ "      GROUP BY x.beneficiary_reg_id) lf ON lf.ben_flow_id = f.ben_flow_id "
@@ -229,7 +229,7 @@ public class ClinicalAssessmentRepository {
 
 	private static final String COUNT_SQL = "SELECT COUNT(*) FROM (" + LISTED_BENEFICIARIES + ") c";
 
-	// Two more placeholders: [8] LIMIT, [9] OFFSET.
+	// Two more placeholders: [9] LIMIT, [10] OFFSET.
 	private static final String PAGE_SQL = LISTED_BENEFICIARIES
 			+ " ORDER BY t.registrationDate DESC, t.benRegId DESC LIMIT ? OFFSET ?";
 
@@ -250,7 +250,13 @@ public class ClinicalAssessmentRepository {
 	private PreparedStatementSetter filterSetter(SearchCriteria c, boolean paged) {
 		return (PreparedStatement ps) -> {
 			int i = 1;
-			ps.setInt(i++, c.villageID());
+			if (c.villageID() == null) {
+				ps.setNull(i++, Types.INTEGER);
+				ps.setNull(i++, Types.INTEGER);
+			} else {
+				ps.setInt(i++, c.villageID());
+				ps.setInt(i++, c.villageID());
+			}
 			i = setOptionalLong(ps, i, c.beneficiaryID());
 			i = setOptionalLong(ps, i, c.beneficiaryRegID());
 			String namePattern = c.beneficiaryName() == null ? null : "%" + escapeLike(c.beneficiaryName()) + "%";
