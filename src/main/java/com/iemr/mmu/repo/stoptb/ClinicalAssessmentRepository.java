@@ -38,8 +38,9 @@ import org.springframework.stereotype.Repository;
 
 /**
  * Reads the Stop TB "Clinical Assessment &amp; Diagnosis" line list for one
- * village. Beneficiaries land on this list automatically (no manual referral)
- * when they meet any of these rules:
+ * village. These rules are NOT used to filter the list; every beneficiary of the
+ * village with an order (see below) is listed, and each row's {@code categories}
+ * names the rules it meets (empty when none):
  *
  * <ol>
  * <li><b>{@link #CATEGORY_ABNORMAL_CXR}</b>: symptomatic or asymptomatic
@@ -55,7 +56,7 @@ import org.springframework.stereotype.Repository;
  * (inclusive), regardless of screening/test results.</li>
  * </ol>
  *
- * On top of those rules, a beneficiary is listed only when they have at least
+ * A beneficiary is listed only when they have at least
  * one non-deleted {@code tb_diagnostic_order} with an {@code external_order_id}
  * (an order created by the Stop TB referral / device integration). The latest
  * such order is returned as {@code externalOrderId} / {@code orderType}, so the
@@ -222,7 +223,9 @@ public class ClinicalAssessmentRepository {
 			// name is matched on the latest visit only: filtering inside lf would let MAX() pick an older
 			// visit whose name matched, returning stale demographics
 			+ "WHERE (? IS NULL OR f.ben_name LIKE ?) "
-			+ ") t WHERE t.cat1 = 1 OR t.cat2 = 1 OR t.cat3 = 1";
+			// No eligibility filter: every beneficiary of the village with an order is listed. cat1-3 are
+			// still computed so each row's "categories" says which rules it meets (empty when none).
+			+ ") t";
 
 	private static final String COUNT_SQL = "SELECT COUNT(*) FROM (" + LISTED_BENEFICIARIES + ") c";
 
