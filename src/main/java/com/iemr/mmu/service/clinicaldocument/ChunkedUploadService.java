@@ -171,7 +171,6 @@ public class ChunkedUploadService {
 	/** ownerUserId: the authenticated caller; every later call on the session must come from the same user. */
 	public Map<String, Object> start(StartRequest body, String ownerUserId) throws IOException {
 		requireCaller(ownerUserId);
-		cryptoUtil.checkCanEncrypt();
 		if (body == null) {
 			throw new IllegalArgumentException("Request body is required");
 		}

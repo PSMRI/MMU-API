@@ -27,11 +27,10 @@ import java.util.Map;
  * Formats:
  * <ul>
  * <li><b>Legacy</b>: FLW-API's own scheme (AES/ECB/PKCS5Padding with the source-defined key), used by every
- * file FLW-API writes. Always readable here. New files are written in it only when
- * {@code clinical.documents.legacy-encryption-writes=true}, a deliberate rollout choice for camps whose
- * FLW-API must still read the files MMU writes.</li>
+ * file FLW-API writes. Always readable here, and used for new files when no deployment key is set,
+ * so FLW-API can read the files MMU writes.</li>
  * <li><b>Managed</b> ({@value #MANAGED_PREFIX}&lt;keyId&gt;:...): AES/GCM with the deployment key from
- * {@code clinical.documents.encryption-key} (base64 of 16/24/32 random bytes). The default for new files.
+ * {@code clinical.documents.encryption-key} (base64 of 16/24/32 random bytes). Used for new files when set.
  * keyId (a hash of the key, not the key) names the key a file was written with, so a reader picks the
  * matching key.</li>
  * <li><b>Managed v1</b> ({@value #MANAGED_V1_PREFIX}...): the managed format before it carried a key id;
@@ -40,9 +39,6 @@ import java.util.Map;
  * Changing the key: set the new key in {@code clinical.documents.encryption-key} and move the old one to
  * {@code clinical.documents.previous-encryption-keys} (comma-separated). New files use the new key; files
  * written under any listed key stay readable, so nothing has to be re-encrypted before the switch.
- *
- * With neither a key nor the legacy opt-in, nothing new can be encrypted: uploads fail with a clear error
- * (see {@link #checkCanEncrypt()}) instead of silently using the key published in the source.
  */
 @Service
 public class CryptoUtil {
@@ -77,9 +73,6 @@ public class CryptoUtil {
 	@Value("${clinical.documents.previous-encryption-keys:}")
 	private String previousKeys;
 
-	@Value("${clinical.documents.legacy-encryption-writes:false}")
-	private boolean legacyWrites;
-
 	private SecretKey managedKey;
 	private String managedKeyId;
 	/** Every key files may have been written with, by key id: the current one first. */
@@ -88,17 +81,16 @@ public class CryptoUtil {
 	public CryptoUtil() {
 	}
 
-	/** For tests: base64 key (or null/blank for none), previous keys, and the legacy-writes opt-in. */
-	CryptoUtil(String base64Key, String previousBase64Keys, boolean legacyWrites) {
+	/** For tests: base64 key (or null/blank for none) and previous keys. */
+	CryptoUtil(String base64Key, String previousBase64Keys) {
 		this.configuredKey = base64Key;
 		this.previousKeys = previousBase64Keys;
-		this.legacyWrites = legacyWrites;
 		init();
 	}
 
-	/** For tests: base64 key, or null/blank for none (then nothing new can be encrypted). */
+	/** For tests: base64 key, or null/blank for none (then new files use the legacy encryption). */
 	CryptoUtil(String base64Key) {
-		this(base64Key, null, false);
+		this(base64Key, null);
 	}
 
 	@PostConstruct
@@ -120,13 +112,7 @@ public class CryptoUtil {
 			}
 		}
 		if (managedKey == null) {
-			if (legacyWrites) {
-				logger.warn("clinical.documents.encryption-key is not set and legacy-encryption-writes is on: new "
-						+ "documents use the legacy file encryption");
-			} else {
-				logger.warn("clinical.documents.encryption-key is not set: document uploads are refused until it is "
-						+ "set (or clinical.documents.legacy-encryption-writes=true is chosen deliberately)");
-			}
+			logger.warn("clinical.documents.encryption-key is not set: new documents use the legacy file encryption");
 		}
 	}
 
@@ -153,30 +139,16 @@ public class CryptoUtil {
 		}
 	}
 
-	/**
-	 * Throws when new files cannot be encrypted here: no managed key and no legacy opt-in. Called before
-	 * an upload is accepted, so nothing is read or staged for an upload that could not be saved.
-	 */
-	public void checkCanEncrypt() {
-		if (managedKey == null && !legacyWrites) {
-			throw new IllegalStateException("Document encryption is not configured on this server: set "
-					+ "clinical.documents.encryption-key (or clinical.documents.legacy-encryption-writes=true)");
-		}
-	}
 
 	/**
-	 * Encrypts with the deployment key (managed format). Without one, and only with the legacy opt-in, the
-	 * inverse of the legacy {@link #decrypt(String)}: the same extra length-suffix padding FLW-API adds before
-	 * AES/ECB/PKCS5Padding, so files written here are read back exactly like FLW-written ones. Otherwise null.
+	 * Encrypts with the deployment key (managed format). Without one, the inverse of the legacy
+	 * {@link #decrypt(String)}: the same extra length-suffix padding FLW-API adds before AES/ECB/PKCS5Padding,
+	 * so files written here are read back exactly like FLW-written ones. Null if encryption fails.
 	 */
 	public String encrypt(String plainValue) {
 		try {
 			if (managedKey != null) {
 				return MANAGED_PREFIX + managedKeyId + ":" + encryptManaged(plainValue);
-			}
-			if (!legacyWrites) {
-				logger.error("Not encrypting diagnostic document: clinical.documents.encryption-key is not set");
-				return null;
 			}
 			SecretKey secretKey = new SecretKeySpec(SECRET_KEY.getBytes(StandardCharsets.UTF_8), ALGORITHM);
 			Cipher cipher = Cipher.getInstance("AES/ECB/PKCS5Padding");

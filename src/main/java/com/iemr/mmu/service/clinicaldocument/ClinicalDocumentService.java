@@ -165,7 +165,6 @@ public class ClinicalDocumentService {
 	 *         files, unknown beneficiary).
 	 */
 	public Map<String, Object> uploadDocuments(UploadRequest request, List<MultipartFile> files) {
-		cryptoUtil.checkCanEncrypt();
 		validateRequest(request);
 		if (files == null || files.isEmpty()) {
 			throw new IllegalArgumentException("At least one file is required");
@@ -214,7 +213,6 @@ public class ClinicalDocumentService {
 	 * @return totals plus one result per item (the single-upload response, or its error)
 	 */
 	public Map<String, Object> bulkUpload(BulkUploadRequest request) {
-		cryptoUtil.checkCanEncrypt(); // a server set-up problem fails the whole request, not each item
 		if (request == null || request.getUploads() == null || request.getUploads().isEmpty()) {
 			throw new IllegalArgumentException("At least one item is required in uploads");
 		}
