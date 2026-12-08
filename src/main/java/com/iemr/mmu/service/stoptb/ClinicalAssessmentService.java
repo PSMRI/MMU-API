@@ -53,7 +53,7 @@ public class ClinicalAssessmentService {
 	/**
 	 * Request body: {"villageID": 123, "beneficiaryID": 1234567890,
 	 * "beneficiaryRegID": 456, "beneficiaryName": "ram", "pageNo": 1, "pageSize": 50}
-	 * — only villageID is required.
+	 * — all optional; without villageID every beneficiary is listed.
 	 *
 	 * @throws IllegalArgumentException when the request is invalid (caller maps it to a 400-style error)
 	 */
@@ -77,9 +77,10 @@ public class ClinicalAssessmentService {
 			throw new IllegalArgumentException("Request body must be a JSON object");
 		}
 
+		// Optional: without it every beneficiary is listed; with it, only that village's.
 		Long villageID = optionalLong(obj, "villageID");
-		if (villageID == null || villageID <= 0 || villageID > Integer.MAX_VALUE) {
-			throw new IllegalArgumentException("villageID is required and must be a positive number");
+		if (villageID != null && (villageID <= 0 || villageID > Integer.MAX_VALUE)) {
+			throw new IllegalArgumentException("villageID must be a positive number");
 		}
 		Long beneficiaryID = optionalLong(obj, "beneficiaryID");
 		Long beneficiaryRegID = optionalLong(obj, "beneficiaryRegID");
@@ -103,7 +104,8 @@ public class ClinicalAssessmentService {
 		int page = pageNo == null ? 1 : (int) Math.min(pageNo, Integer.MAX_VALUE / MAX_PAGE_SIZE);
 		int size = pageSize == null ? DEFAULT_PAGE_SIZE : (int) Math.min(pageSize, MAX_PAGE_SIZE);
 
-		return new SearchCriteria(villageID.intValue(), beneficiaryID, beneficiaryRegID, name, page, size);
+		return new SearchCriteria(villageID == null ? null : villageID.intValue(), beneficiaryID, beneficiaryRegID,
+				name, page, size);
 	}
 
 	/** Accepts the value as a JSON number or a numeric string; absent/null/blank means "not given". */

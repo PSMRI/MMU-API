@@ -56,7 +56,7 @@ public class ClinicalAssessmentController {
 	@Operation(summary = "Line list of a village's beneficiaries for Clinical Assessment & Diagnosis: every "
 			+ "beneficiary with a diagnostic order. Each row's categories lists the clinical rules it meets "
 			+ "(abnormal CXR; CXR not done and symptomatic/at-risk; child 3-14), empty when none. "
-			+ "Body: {\"villageID\": Integer (required), "
+			+ "Body: {\"villageID\": Integer (optional, omit to list all villages), "
 			+ "\"beneficiaryID\": Long, \"beneficiaryRegID\": Long, \"beneficiaryName\": String, "
 			+ "\"pageNo\": Integer (default 1), \"pageSize\": Integer (default 50, max 500)}")
 	@PostMapping(value = "/getBeneficiaries")
