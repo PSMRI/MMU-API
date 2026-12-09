@@ -171,13 +171,16 @@ class ClinicalDocumentServiceTest {
 	}
 
 	@Test
-	void uploadIsRefusedWhenNoEncryptionKeyIsConfigured() {
+	void uploadWithoutAnEncryptionKeyIsSavedWithTheLegacyEncryption() throws IOException {
 		ReflectionTestUtils.setField(cryptoUtil, "configuredKey", "");
 		ReflectionTestUtils.invokeMethod(cryptoUtil, "init");
 		byte[] pdf = "%PDF-1.4\nhello".getBytes(StandardCharsets.US_ASCII);
-		org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> service.uploadDocuments(request(),
-				List.of(new MockMultipartFile("files", "a.pdf", "application/pdf", pdf))));
-		verify(repository, org.mockito.Mockito.never()).insertDocument(org.mockito.ArgumentMatchers.any());
+		service.uploadDocuments(request(), List.of(new MockMultipartFile("files", "a.pdf", "application/pdf", pdf)));
+		ArgumentCaptor<NewDocument> row = ArgumentCaptor.forClass(NewDocument.class);
+		verify(repository).insertDocument(row.capture());
+		String encrypted = Files.readString(storageRoot.resolve(row.getValue().storedPath));
+		org.junit.jupiter.api.Assertions.assertFalse(encrypted.startsWith("AMRITv3:"), "legacy format, not managed");
+		assertArrayEquals(pdf, readStored(row.getValue()));
 	}
 
 	@Test

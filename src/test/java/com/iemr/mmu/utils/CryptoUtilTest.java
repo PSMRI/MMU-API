@@ -1,7 +1,9 @@
 package com.iemr.mmu.utils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,8 +25,8 @@ class CryptoUtilTest {
 	private static final String OTHER_KEY = Base64.getEncoder()
 			.encodeToString(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 });
 
-	/** Legacy writes chosen deliberately: files FLW-API can read. */
-	private final CryptoUtil legacy = new CryptoUtil(null, null, true);
+	/** No deployment key: new files use the legacy encryption, which FLW-API can read. */
+	private final CryptoUtil legacy = new CryptoUtil(null);
 
 	@Test
 	void legacyEncryptIsTheInverseOfDecryptForEveryPaddingLength() {
@@ -48,10 +50,12 @@ class CryptoUtilTest {
 	}
 
 	@Test
-	void withoutAKeyOrTheLegacyOptInNothingNewIsEncrypted() {
+	void withoutAKeyNewFilesUseTheLegacyEncryption() {
 		CryptoUtil none = new CryptoUtil(null);
-		assertNull(none.encrypt("x"), "the source-defined key is not used for new files by default");
-		assertThrows(IllegalStateException.class, none::checkCanEncrypt);
+		String encrypted = none.encrypt("x");
+		assertNotNull(encrypted);
+		assertFalse(encrypted.startsWith(CryptoUtil.MANAGED_PREFIX));
+		assertEquals("x", none.decrypt(encrypted));
 		// existing legacy files are still read
 		assertEquals("old file", none.decrypt(legacy.encrypt("old file")));
 	}
@@ -59,7 +63,6 @@ class CryptoUtilTest {
 	@Test
 	void withADeploymentKeyNewFilesUseTheManagedFormatWithTheKeyId() {
 		CryptoUtil managed = new CryptoUtil(KEY);
-		managed.checkCanEncrypt();
 		String encrypted = managed.encrypt("hello");
 		assertTrue(encrypted.startsWith(CryptoUtil.MANAGED_PREFIX));
 		assertTrue(encrypted.substring(CryptoUtil.MANAGED_PREFIX.length()).matches("[0-9a-f]{16}:.+"), encrypted);
@@ -77,7 +80,7 @@ class CryptoUtilTest {
 	@Test
 	void afterAKeyChangeFilesWrittenUnderThePreviousKeyStayReadable() {
 		String underOld = new CryptoUtil(KEY).encrypt("written before the change");
-		CryptoUtil rotated = new CryptoUtil(OTHER_KEY, KEY, false);
+		CryptoUtil rotated = new CryptoUtil(OTHER_KEY, KEY);
 		assertEquals("written before the change", rotated.decrypt(underOld));
 		String underNew = rotated.encrypt("written after");
 		assertNotEquals(underOld.substring(0, 25), underNew.substring(0, 25), "new key id");
@@ -88,7 +91,7 @@ class CryptoUtilTest {
 	void managedFilesWithoutAKeyIdAreReadWithAnyConfiguredKey() throws Exception {
 		String v1 = CryptoUtil.MANAGED_V1_PREFIX + gcm(new byte[32], "first managed format");
 		assertEquals("first managed format", new CryptoUtil(KEY).decrypt(v1));
-		assertEquals("first managed format", new CryptoUtil(OTHER_KEY, KEY, false).decrypt(v1));
+		assertEquals("first managed format", new CryptoUtil(OTHER_KEY, KEY).decrypt(v1));
 		// no matching key: reported as a missing key, since it cannot be told from damage
 		assertThrows(CryptoUtil.KeyUnavailableException.class, () -> new CryptoUtil(OTHER_KEY).decryptOrExplain(v1));
 	}
@@ -107,7 +110,7 @@ class CryptoUtilTest {
 	void anInvalidKeyFailsAtStartup() {
 		assertThrows(IllegalStateException.class, () -> new CryptoUtil("not base64!"));
 		assertThrows(IllegalStateException.class, () -> new CryptoUtil(Base64.getEncoder().encodeToString(new byte[10])));
-		assertThrows(IllegalStateException.class, () -> new CryptoUtil(KEY, "not base64!", false));
+		assertThrows(IllegalStateException.class, () -> new CryptoUtil(KEY, "not base64!"));
 	}
 
 	/** The managed format as written before it carried a key id: base64(iv + AES/GCM ciphertext). */
