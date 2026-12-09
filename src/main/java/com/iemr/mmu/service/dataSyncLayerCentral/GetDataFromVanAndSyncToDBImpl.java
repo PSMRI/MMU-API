@@ -24,6 +24,7 @@ package com.iemr.mmu.service.dataSyncLayerCentral;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,12 +63,26 @@ public class GetDataFromVanAndSyncToDBImpl implements GetDataFromVanAndSyncToDB 
     @Value("${dataSync.translateVanLinks:false}")
     private boolean translateVanLinksEnabled;
 
+    // a row central 3.8.x / 3.9.x saved without VanSerialNo is found by VanID + VisitCode + beneficiary and given the
+    // van's ID (see DataSyncRepositoryCentral.claimEmptyLabelRow); works only together with translateVanLinks
+    @Value("${dataSync.claimEmptyVanLabels:true}")
+    private boolean claimEmptyLabelsEnabled = true;
+
+    @Autowired
+    private VanKeyFallback vanKeyFallback;
+
     // link column -> {table it points to, that table's ID column}
     private static final Map<String, String[]> VAN_LINKS = new LinkedHashMap<>();
     static {
         VAN_LINKS.put("BenVisitID", new String[] { "t_benvisitdetail", "BenVisitID" });
         VAN_LINKS.put("PrescriptionID", new String[] { "t_prescription", "PrescriptionID" });
+        // Stop TB tables (tb_stoptb_general_examination, tb_stoptb_general_opd) name the visit link benVisitID
+        VAN_LINKS.put("benVisitID", new String[] { "t_benvisitdetail", "BenVisitID" });
     }
+
+    // tables whose old uploads may lack VanSerialNo, with their ID column (claimEmptyLabelRow)
+    private static final Map<String, String> EMPTY_LABEL_TABLES = Map.of("t_benvisitdetail", "BenVisitID",
+            "t_prescription", "PrescriptionID");
 
     private static final Map<Integer, List<String>> TABLE_GROUPS = new HashMap<>();
     static {
@@ -346,6 +361,8 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
     List<Map<String, Object>> dataToBesync = syncUploadDataDigester.getSyncData();
     List<Object[]> syncDataListInsert = new ArrayList<>();
     List<Object[]> syncDataListUpdate = new ArrayList<>();
+    // same order as syncDataListInsert: what is needed to save a row one by one when the batch insert hits a duplicate
+    List<PendingInsert> pendingInserts = new ArrayList<>();
 
     Map<Integer, Integer> insertIndexMap = new HashMap<>();
     Map<Integer, Integer> updateIndexMap = new HashMap<>();
@@ -482,6 +499,52 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
             continue;
         }
 
+        // not on central under the van key: an old upload of this visit / prescription may be there without it
+        if (recordCheck == 0 && translateVanLinksEnabled && claimEmptyLabelsEnabled
+                && EMPTY_LABEL_TABLES.containsKey(syncTableName.toLowerCase())) {
+            try {
+                DataSyncRepositoryCentral.EmptyLabelClaim claim = dataSyncRepositoryCentral.claimEmptyLabelRow(
+                        schemaName, syncTableName, EMPTY_LABEL_TABLES.get(syncTableName.toLowerCase()), vanSerialNo,
+                        vanID, cleanRecord.get("VisitCode"), cleanRecord.get("BeneficiaryRegID"),
+                        cleanRecord.get("BenVisitID"));
+                if (claim != null && claim.centralId() != null)
+                    recordCheck = 1; // now carries the van key: the normal update below syncs onto it
+                else if (claim != null && claim.reason() != null)
+                    logger.warn("{} van ID {} (van {}) inserted as a new row: {}", syncTableName, vanSerialNo, vanID,
+                            claim.reason());
+            } catch (Exception e) {
+                logger.error("Empty-label lookup failed for {} VanSerialNo={} VanID={}: {}", syncTableName,
+                        vanSerialNo, vanID, e.getMessage(), e);
+                syncResults.add(new SyncResult(schemaName, syncTableName, vanSerialNo,
+                        syncUploadDataDigester.getSyncedBy(), false,
+                        "Empty-label lookup failed: " + extractMainErrorReason(e)));
+                overallSuccess = false;
+                continue;
+            }
+        }
+
+        // not on central under the van key: diagnostic rows may still be there under external_order_id
+        VanKeyFallback.Outcome byBusinessKey = null;
+        if (recordCheck == 0 && vanKeyFallback != null && vanKeyFallback.handles(syncTableName)) {
+            try {
+                byBusinessKey = vanKeyFallback.find(schemaName, syncTableName, cleanRecord, vanSerialNo, vanID);
+            } catch (Exception e) {
+                logger.error("Lookup by business key failed for {} VanSerialNo={} VanID={}: {}", syncTableName,
+                        vanSerialNo, vanID, e.getMessage(), e);
+                syncResults.add(new SyncResult(schemaName, syncTableName, vanSerialNo,
+                        syncUploadDataDigester.getSyncedBy(), false,
+                        "Lookup by business key failed: " + extractMainErrorReason(e)));
+                overallSuccess = false;
+                continue;
+            }
+            if (byBusinessKey.status() == VanKeyFallback.Status.REFUSED) {
+                syncResults.add(new SyncResult(schemaName, syncTableName, vanSerialNo,
+                        syncUploadDataDigester.getSyncedBy(), false, "Central row conflict: " + byBusinessKey.reason()));
+                overallSuccess = false;
+                continue;
+            }
+        }
+
         List<Object> currentRecordValues = new ArrayList<>();
         for (String column : serverColumnsList) {
             logger.debug("Column="+column);
@@ -498,31 +561,31 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
 
         Object[] objArr = currentRecordValues.toArray();
 
+        if (byBusinessKey != null && byBusinessKey.status() == VanKeyFallback.Status.FOUND) {
+            SyncResult result = syncOntoRowFoundByBusinessKey(schemaName, syncTableName, serverColumnsList, objArr,
+                    byBusinessKey, vanSerialNo, vanID, syncUploadDataDigester.getSyncedBy());
+            if (result.isSuccess() && byBusinessKey.writeKey())
+                vanIDByResultIndex.put(syncResults.size(), vanID); // now findable by the van key for down-sync
+            syncResults.add(result);
+            if (!result.isSuccess())
+                overallSuccess = false;
+            continue;
+        }
+
         int currentSyncResultIndex = syncResults.size();
         syncResults.add(new SyncResult(schemaName, syncTableName, vanSerialNo,
                 syncUploadDataDigester.getSyncedBy(), false, "Pending"));
         vanIDByResultIndex.put(currentSyncResultIndex, vanID);
 
+        Object[] updateParams = buildUpdateParams(objArr, vanSerialNo, syncTableName, cleanRecord, vanID);
+
         if (recordCheck == 0) {
             insertIndexMap.put(currentSyncResultIndex, syncDataListInsert.size());
             syncDataListInsert.add(objArr);
+            pendingInserts.add(new PendingInsert(objArr, updateParams, vanSerialNo, vanID, syncFacilityID));
         } else {
-            List<Object> updateParams = new ArrayList<>(Arrays.asList(objArr));
-            updateParams.add(String.valueOf(vanSerialNo));
-            if (Arrays.asList("t_patientissue", "t_physicalstockentry", "t_stockadjustment", "t_saitemmapping",
-                    "t_stocktransfer", "t_patientreturn", "t_facilityconsumption", "t_indent",
-                    "t_indentorder", "t_indentissue", "t_itemstockentry", "t_itemstockexit")
-                    .contains(syncTableName.toLowerCase()) && cleanRecord.containsKey("SyncFacilityID")) {
-                        logger.info("Adding SyncFacilityID to update params for table {}", syncTableName);
-                updateParams.add(String.valueOf(cleanRecord.get("SyncFacilityID")));
-            } else {
-                logger.info("Adding VanID to update params for table {}", syncTableName);
-                updateParams.add(String.valueOf(vanID));
-            }
-
             updateIndexMap.put(currentSyncResultIndex, syncDataListUpdate.size());
-            logger.info("Update Params=",updateParams.toArray());
-            syncDataListUpdate.add(updateParams.toArray());
+            syncDataListUpdate.add(updateParams);
         }
     }
 
@@ -563,7 +626,25 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
         } catch (Exception e) {
             String mainErrorReason = extractMainErrorReason(e);
             logger.info("Batch insert failed for table {}: {}", syncTableName, mainErrorReason, e);
-            
+
+            if (isDuplicateKey(e)) {
+                // a row of this batch is already on central (the same upload arrived twice, or rows of the
+                // failed batch were inserted before the error): save the rows one by one, updating those that
+                // are already there instead of storing a second copy
+                logger.warn("Duplicate key in batch insert for table {} - saving its {} rows one by one",
+                        syncTableName, insertIndexMap.size());
+                String queryUpdate = getQueryToUpdateDataToServerDB(schemaName, serverColumns, syncTableName);
+                for (Map.Entry<Integer, Integer> entry : insertIndexMap.entrySet()) {
+                    SyncResult rowResult = insertOrUpdateRow(schemaName, syncTableName, vanAutoIncColumnName,
+                            serverColumns, queryInsert, queryUpdate, pendingInserts.get(entry.getValue()),
+                            syncUploadDataDigester.getSyncedBy());
+                    syncResults.set(entry.getKey(), rowResult);
+                    if (!rowResult.isSuccess()) {
+                        insertSuccess = false;
+                        overallSuccess = false;
+                    }
+                }
+            } else {
             // Mark ALL inserts as failed
             for (Map.Entry<Integer, Integer> entry : insertIndexMap.entrySet()) {
                 int syncResultIndex = entry.getKey();
@@ -575,6 +656,7 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
             }
             insertSuccess = false;
             overallSuccess = false;
+            }
         }
     }
 
@@ -635,7 +717,131 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
 
     return overallSuccess;
 }
-   
+
+    private static final List<String> FACILITY_KEYED_TABLES = Arrays.asList("t_patientissue",
+            "t_physicalstockentry", "t_stockadjustment", "t_saitemmapping", "t_stocktransfer", "t_patientreturn",
+            "t_facilityconsumption", "t_indent", "t_indentorder", "t_indentissue", "t_itemstockentry",
+            "t_itemstockexit");
+
+    // MySQL error code for "Duplicate entry ... for key ..."
+    private static final int MYSQL_DUPLICATE_ENTRY = 1062;
+
+    /** A row of the insert batch, with what is needed to save it on its own. */
+    static final class PendingInsert {
+        final Object[] insertParams;
+        final Object[] updateParams;
+        final String vanSerialNo;
+        final String vanID;
+        final int syncFacilityID;
+
+        PendingInsert(Object[] insertParams, Object[] updateParams, String vanSerialNo, String vanID,
+                int syncFacilityID) {
+            this.insertParams = insertParams;
+            this.updateParams = updateParams;
+            this.vanSerialNo = vanSerialNo;
+            this.vanID = vanID;
+            this.syncFacilityID = syncFacilityID;
+        }
+    }
+
+    /** Parameters of getQueryToUpdateDataToServerDB: the column values, then VanSerialNo and VanID/SyncFacilityID. */
+    private Object[] buildUpdateParams(Object[] values, String vanSerialNo, String syncTableName,
+            Map<String, Object> cleanRecord, String vanID) {
+        List<Object> updateParams = new ArrayList<>(Arrays.asList(values));
+        updateParams.add(String.valueOf(vanSerialNo));
+        if (FACILITY_KEYED_TABLES.contains(syncTableName.toLowerCase()) && cleanRecord.containsKey("SyncFacilityID"))
+            updateParams.add(String.valueOf(cleanRecord.get("SyncFacilityID")));
+        else
+            updateParams.add(String.valueOf(vanID));
+        return updateParams.toArray();
+    }
+
+    /**
+     * Saves one row after its batch insert failed on a duplicate key: updates it when the row (same VanSerialNo and
+     * VanID / SyncFacilityID) is already on central, otherwise inserts it. A duplicate of some other row (not this
+     * van row) is still reported as a failure.
+     */
+    SyncResult insertOrUpdateRow(String schemaName, String tableName, String vanAutoIncColumnName,
+            String serverColumns, String queryInsert, String queryUpdate, PendingInsert row, String syncedBy) {
+        try {
+            if (isRowOnCentral(schemaName, tableName, vanAutoIncColumnName, row))
+                return updateExistingRow(schemaName, tableName, serverColumns, queryUpdate, row, syncedBy);
+
+            int[] inserted = dataSyncRepositoryCentral.syncDataToCentralDB(schemaName, tableName, serverColumns,
+                    queryInsert, java.util.Collections.singletonList(row.insertParams));
+            boolean success = inserted.length > 0 && inserted[0] > 0;
+            return new SyncResult(schemaName, tableName, row.vanSerialNo, syncedBy, success,
+                    success ? null : "Insert failed (code: " + (inserted.length > 0 ? inserted[0] : "unknown") + ")");
+        } catch (Exception e) {
+            // the row arrived from another request between the check and the insert
+            if (isDuplicateKey(e)) {
+                try {
+                    if (isRowOnCentral(schemaName, tableName, vanAutoIncColumnName, row))
+                        return updateExistingRow(schemaName, tableName, serverColumns, queryUpdate, row, syncedBy);
+                } catch (Exception again) {
+                    e = again;
+                }
+            }
+            logger.warn("Row VanSerialNo={} VanID={} of table {} not saved: {}", row.vanSerialNo, row.vanID,
+                    tableName, e.getMessage());
+            return new SyncResult(schemaName, tableName, row.vanSerialNo, syncedBy, false,
+                    "INSERT: " + extractMainErrorReason(e));
+        }
+    }
+
+    private boolean isRowOnCentral(String schemaName, String tableName, String vanAutoIncColumnName,
+            PendingInsert row) {
+        return dataSyncRepositoryCentral.checkRecordIsAlreadyPresentOrNot(schemaName, tableName, row.vanSerialNo,
+                row.vanID, vanAutoIncColumnName, row.syncFacilityID) > 0;
+    }
+
+    private SyncResult updateExistingRow(String schemaName, String tableName, String serverColumns,
+            String queryUpdate, PendingInsert row, String syncedBy) {
+        logger.info("Row VanSerialNo={} VanID={} of table {} is already on central - updated, not inserted again",
+                row.vanSerialNo, row.vanID, tableName);
+        int[] updated = dataSyncRepositoryCentral.syncDataToCentralDB(schemaName, tableName, serverColumns,
+                queryUpdate, java.util.Collections.singletonList(row.updateParams));
+        boolean success = updated.length > 0 && updated[0] > 0;
+        return new SyncResult(schemaName, tableName, row.vanSerialNo, syncedBy, success,
+                success ? null : "No matching row (0 rows updated)");
+    }
+
+    static boolean isDuplicateKey(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            if (t instanceof org.springframework.dao.DuplicateKeyException)
+                return true;
+            if (t instanceof java.sql.SQLException && ((java.sql.SQLException) t).getErrorCode() == MYSQL_DUPLICATE_ENTRY)
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * The van row is synced onto central's row found by business key (see VanKeyFallback): the normal update, same
+     * columns and values, matched on central's id. vanSerialNo / vanID are written only when central's row has none.
+     */
+    private SyncResult syncOntoRowFoundByBusinessKey(String schemaName, String tableName, List<String> serverColumns,
+            Object[] values, VanKeyFallback.Outcome found, String vanSerialNo, String vanID, String syncedBy) {
+        String query = vanKeyFallback.updateQuery(schemaName, tableName, serverColumns, found.keyWrite());
+        Object[] params = vanKeyFallback.updateParams(serverColumns, values, found.keyWrite(), vanSerialNo, vanID,
+                found.centralId());
+        try {
+            int[] updated = dataSyncRepositoryCentral.syncDataToCentralDB(schemaName, tableName,
+                    String.join(",", serverColumns), query, Collections.singletonList(params));
+            if (updated.length == 1 && updated[0] > 0) {
+                vanKeyFallback.logSynced(schemaName, tableName, found, vanSerialNo, vanID);
+                return new SyncResult(schemaName, tableName, vanSerialNo, syncedBy, true, null);
+            }
+            return new SyncResult(schemaName, tableName, vanSerialNo, syncedBy, false,
+                    "Central row " + found.centralId() + " (" + found.keyText()
+                            + ") changed during sync; sent again on next upload");
+        } catch (Exception e) {
+            logger.error("Sync by business key failed for {} {}: {}", tableName, found.keyText(), e.getMessage(), e);
+            return new SyncResult(schemaName, tableName, vanSerialNo, syncedBy, false,
+                    "UPDATE: " + extractMainErrorReason(e));
+        }
+    }
+
     /**
      * m_synctabledetail maps van columns to server columns by position: the van's own ID (VanAutoIncColumnName,
      * e.g. BenVisitID, ItemStockEntryID) sits where the server list has VanSerialNo. Records are filled by name, so
@@ -663,20 +869,44 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
      */
     String translateVanLinks(String schemaName, String tableName, Map<String, Object> record,
             List<String> serverColumns, String vanID) {
+        Long centralVisitID = null; // the central visit this record was linked to, once BenVisitID is done
         for (Map.Entry<String, String[]> link : VAN_LINKS.entrySet()) {
             String column = link.getKey();
             String parentTable = link.getValue()[0];
             Object vanValue = record.get(column);
-            if (vanValue == null || vanID == null || tableName.equalsIgnoreCase(parentTable)
+            if (vanValue == null || isZero(vanValue) || vanID == null || tableName.equalsIgnoreCase(parentTable)
                     || !hasColumn(serverColumns, column))
                 continue;
             Long centralID = dataSyncRepositoryCentral.findCentralIdOfVanRow(schemaName, parentTable,
                     link.getValue()[1], vanValue, vanID);
+            if (centralID == null && claimEmptyLabelsEnabled) {
+                // the parent may be on central without its VanSerialNo (uploaded by central 3.8.x / 3.9.x)
+                DataSyncRepositoryCentral.EmptyLabelClaim claim = dataSyncRepositoryCentral.claimEmptyLabelRow(
+                        schemaName, parentTable, link.getValue()[1], vanValue, vanID, firstOf(record, "VisitCode", "visitCode"),
+                        firstOf(record, "BeneficiaryRegID", "beneficiary_reg_id"), centralVisitID);
+                if (claim != null && claim.reason() != null)
+                    return "Linked " + parentTable + " (van ID " + vanValue + "): " + claim.reason();
+                centralID = claim == null ? null : claim.centralId();
+            }
             if (centralID == null)
                 return "Linked " + parentTable + " (van ID " + vanValue + ") not on central yet; sent again on next upload";
             record.put(column, centralID);
+            if ("BenVisitID".equals(column))
+                centralVisitID = centralID;
         }
         return null;
+    }
+
+    /** 0 in a link column means "no linked row" (e.g. a Stop TB exam saved without a visit): nothing to translate. */
+    private static boolean isZero(Object value) {
+        String text = String.valueOf(value).trim();
+        return text.equals("0") || text.equals("0.0");
+    }
+
+    /** Standard tables use VisitCode / BeneficiaryRegID, Stop TB tables visitCode / beneficiary_reg_id. */
+    private static Object firstOf(Map<String, Object> record, String name, String stopTbName) {
+        Object value = record.get(name);
+        return value != null ? value : record.get(stopTbName);
     }
 
     private static boolean hasColumn(List<String> columns, String name) {

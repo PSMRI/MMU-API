@@ -69,12 +69,59 @@ public class DataSyncRepository {
 
 	}
 
+	// STOP-855: a row that was created and deleted on this laptop before it was ever uploaded is not sent to
+	// central. Stop TB OPD re-sends left lakhs of such deleted copies in these db_iemr tables.
+	static final String SKIPPED_DELETED_REASON = "Skipped: deleted on this laptop before upload (STOP-855)";
+	private static final String SKIP_SET = " SET processed = 'P', SyncFailureReason = ? WHERE Deleted = 1"
+			+ " AND processed != 'P' AND SyncedDate IS NULL AND CentralID IS NULL";
+
+	/**
+	 * Fixed statement for each table in scope, null for any other table. Central never had these rows, so
+	 * there is nothing to tell central. A row is still uploaded when it was ever tried before (SyncedDate
+	 * set: central may have it and must learn of the delete) or when it came from central (CentralID set).
+	 */
+	private static String skipDeletedSql(String schema, String table) {
+		if (!"db_iemr".equalsIgnoreCase(schema) || table == null) return null;
+		switch (table.toLowerCase()) {
+		case "t_prescription":
+			return "UPDATE db_iemr.t_prescription" + SKIP_SET;
+		case "t_prescribeddrug":
+			return "UPDATE db_iemr.t_prescribeddrug" + SKIP_SET;
+		case "t_benchiefcomplaint":
+			return "UPDATE db_iemr.t_benchiefcomplaint" + SKIP_SET;
+		default:
+			return null;
+		}
+	}
+
+	/**
+	 * Marks rows deleted on this laptop before any upload attempt as processed, so they are not sent.
+	 *
+	 * @return rows marked, 0 for tables not in scope
+	 */
+	int skipRowsDeletedBeforeUpload(String schema, String table) {
+		String sql = skipDeletedSql(schema, table);
+		if (sql == null) return 0;
+		int marked;
+		try {
+			marked = getJdbcTemplate().update(sql, SKIPPED_DELETED_REASON);
+		} catch (org.springframework.dao.DataAccessException e) {
+			// e.g. a laptop DB older than AMRIT-DB V121 (no CentralID): upload everything as before.
+			logger.warn("{}.{}: STOP-855 deleted-row skip not applied: {}", schema, table, e.getMessage());
+			return 0;
+		}
+		if (marked > 0) logger.info("{}.{}: {} row(s) deleted before upload marked processed, not sent", schema,
+				table, marked);
+		return marked;
+	}
+
 	// ---------------------------- Upload repository
 	public List<Map<String, Object>> getDataForGivenSchemaAndTable(String schema, String table, String columnNames)
 			throws Exception {
 		jdbcTemplate = getJdbcTemplate();
 		String baseQuery;
 		List<Map<String, Object>> resultSetList = new ArrayList<>();
+		skipRowsDeletedBeforeUpload(schema, table);
 
 		if (table != null && table.equalsIgnoreCase("m_beneficiaryregidmapping")) {
 			baseQuery = " SELECT " + columnNames + " FROM " + schema + "." + table
@@ -329,6 +376,47 @@ public class DataSyncRepository {
 		if (resultSet == null || resultSet.isEmpty())
 			return null;
 
+		return resultSet.get(0);
+	}
+
+	/***
+	 * Finds a row this van created itself, for a central row that the CentralID match missed. A row created on the
+	 * laptop has no CentralID, so without this lookup down-sync inserts a second copy of the van's own record.
+	 *
+	 * The match is by VanSerialNo + VanID (VanSerialNo is the laptop's own key; older rows may have it empty, so the
+	 * primary key is compared too). When central has no VanSerialNo for the row, a visit is matched by VisitCode +
+	 * BeneficiaryRegID instead. Only rows not yet linked to another central row (CentralID IS NULL) are matched.
+	 */
+	public Map<String, Object> getOwnLocalRecordForDownSync(String schema, String table, String autoIncColumnName,
+			Object vanSerialNo, Object vanID, Object visitCode, Object beneficiaryRegID, String lastModColumn) {
+		if (vanID == null)
+			return null;
+
+		jdbcTemplate = getJdbcTemplate();
+		// schema, table & column names cannot be bound as query parameters, so each of
+		// them is validated before it is concatenated into the query
+		String validSchema = SqlIdentifierValidator.validatedSchemaName(schema);
+		String validTable = SqlIdentifierValidator.validatedTableName(table);
+		String validPkColumn = SqlIdentifierValidator.validatedColumnName(autoIncColumnName);
+		String validLastModColumn = SqlIdentifierValidator.validatedColumnName(lastModColumn);
+
+		String select = " SELECT " + validPkColumn + ", CentralID, Processed, " + validLastModColumn
+				+ " AS LastModDate, LastDownSyncDate FROM " + validSchema + "." + validTable
+				+ " WHERE VanID = ? AND CentralID IS NULL AND ";
+
+		List<Map<String, Object>> resultSet = null;
+		if (vanSerialNo != null) {
+			resultSet = jdbcTemplate.queryForList(select + " ( VanSerialNo = ? OR ( VanSerialNo IS NULL AND "
+					+ validPkColumn + " = ? ) ) ORDER BY " + validPkColumn + " LIMIT 1 ", vanID, vanSerialNo,
+					vanSerialNo);
+		} else if (visitCode != null && beneficiaryRegID != null) {
+			resultSet = jdbcTemplate.queryForList(
+					select + " VisitCode = ? AND BeneficiaryRegID = ? ORDER BY " + validPkColumn + " LIMIT 1 ", vanID,
+					visitCode, beneficiaryRegID);
+		}
+
+		if (resultSet == null || resultSet.isEmpty())
+			return null;
 		return resultSet.get(0);
 	}
 
