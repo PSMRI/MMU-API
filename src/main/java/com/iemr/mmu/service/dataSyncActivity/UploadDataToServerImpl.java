@@ -1,5 +1,5 @@
 /*
-* AMRIT – Accessible Medical Records via Integrated Technology
+* AMRIT – Accessible Medical Records via Integrated Technologies
 * Integrated EHR (Electronic Health Records) Solution
 *
 * Copyright (C) "Piramal Swasthya Management and Research Institute"
@@ -97,6 +97,9 @@ public class UploadDataToServerImpl implements UploadDataToServer {
     private SyncUtilityClassRepo syncutilityClassRepo;
     @Autowired
     private CookieUtil cookieUtil;
+
+    @Autowired(required = false)
+    private ConsentEvidencePushClient consentEvidencePushClient;
     boolean criticalTableFailure = false; // Add this flag
 
     /**
@@ -108,6 +111,9 @@ public class UploadDataToServerImpl implements UploadDataToServer {
     public String getDataToSyncToServer(int vanID, String user, String Authorization, String token) throws Exception {
         String syncData = null;
         syncData = syncIntercepter(vanID, user, Authorization, token);
+        // Consent proof files follow their rows (Consent-API feature 011); never fails the sync.
+        if (consentEvidencePushClient != null)
+            consentEvidencePushClient.pushAfterUpload(Authorization, token);
         return syncData;
     }
 
