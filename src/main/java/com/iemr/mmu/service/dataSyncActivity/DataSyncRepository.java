@@ -172,7 +172,9 @@ public class DataSyncRepository {
 		}
 
 		Timestamp syncedDate = new Timestamp(System.currentTimeMillis());
-		int updatedRows = jdbcTemplate.update(query, status, syncedDate, user, reason);
+		// STOP-931: a reason longer than the column (VARCHAR(255) on some tables) failed this update
+		// and stopped the whole upload; the full reason is logged by the caller.
+		int updatedRows = jdbcTemplate.update(query, status, syncedDate, user, SyncFailureReason.fit(reason));
 		return updatedRows;
 
 	}
