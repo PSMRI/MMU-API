@@ -45,6 +45,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
@@ -659,18 +660,31 @@ public class UploadDataToServerImpl implements UploadDataToServer {
             logger.error("Connection error during sync: {}", e.getMessage(), e);
 
             // Mark all as failed due to connection error
+            String reason = SyncFailureReason.forConnectionError(e);
             for (Map<String, Object> map : dataToBesync) {
                 failedVanSerialNos.add(String.valueOf(map.get(vanAutoIncColumnName)));
-                failureReasons.add("Connection failed: " + e.getMessage());
+                failureReasons.add(reason);
+            }
+            failCount = failedVanSerialNos.size();
+
+        } catch (RestClientResponseException e) {
+            logger.error("Central returned HTTP {} during sync of {}: {}", e.getStatusCode().value(), tableName,
+                    e.getResponseBodyAsString(), e);
+
+            String reason = SyncFailureReason.forHttpError(e);
+            for (Map<String, Object> map : dataToBesync) {
+                failedVanSerialNos.add(String.valueOf(map.get(vanAutoIncColumnName)));
+                failureReasons.add(reason);
             }
             failCount = failedVanSerialNos.size();
 
         } catch (Exception e) {
             logger.error("Unexpected error during sync: {}", e.getMessage(), e);
 
+            String reason = SyncFailureReason.forOtherError(e);
             for (Map<String, Object> map : dataToBesync) {
                 failedVanSerialNos.add(String.valueOf(map.get(vanAutoIncColumnName)));
-                failureReasons.add("Unexpected error: " + e.getMessage());
+                failureReasons.add(reason);
             }
             failCount = failedVanSerialNos.size();
         }
@@ -684,6 +698,8 @@ public class UploadDataToServerImpl implements UploadDataToServer {
         }
         if (!failedVanSerialNos.isEmpty()) {
             String firstError = failureReasons.isEmpty() ? "Unknown error" : failureReasons.get(0);
+            logger.warn("Upload failed for {} {} row(s) {}: {}", tableName, failedVanSerialNos.size(),
+                    failedVanSerialNos, firstError);
             dataSyncRepository.updateProcessedFlagInVan(schemaName, tableName, failedVanSerialNos,
                     vanAutoIncColumnName, user, "F", firstError);
         }
