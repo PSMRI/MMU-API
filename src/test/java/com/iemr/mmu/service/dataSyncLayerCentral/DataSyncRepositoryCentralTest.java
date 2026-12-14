@@ -48,12 +48,11 @@ class DataSyncRepositoryCentralTest {
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
-        repository = new DataSyncRepositoryCentral();
     }
 
     @Test
     void testCheckRecordIsAlreadyPresentOrNot_withSyncFacilityID() {
-        String schema = "schema";
+        String schema = "db_iemr";
         String table = "t_patientissue";
         String vanSerialNo = "VSN";
         String vanID = "VID";
@@ -68,8 +67,8 @@ class DataSyncRepositoryCentralTest {
 
     @Test
     void testCheckRecordIsAlreadyPresentOrNot_withVanID() {
-        String schema = "schema";
-        String table = "other_table";
+        String schema = "db_iemr";
+        String table = "t_benvisitdetail";
         String vanSerialNo = "VSN";
         String vanID = "VID";
         String vanAutoIncColumnName = "id";
@@ -110,8 +109,8 @@ class DataSyncRepositoryCentralTest {
 
     @Test
     void testGetMasterDataFromTable_allBranches() throws Exception {
-        String schema = "schema";
-        String table = "table";
+        String schema = "db_iemr";
+        String table = "t_benvisitdetail";
         String columnNames = "col1,col2";
         Timestamp lastDownloadDate = new Timestamp(System.currentTimeMillis());
         Integer vanID = 1;
