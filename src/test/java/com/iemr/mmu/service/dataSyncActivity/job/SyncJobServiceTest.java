@@ -229,6 +229,36 @@ class SyncJobServiceTest {
 	}
 
 	@Test
+	void aRunStartedWhileThePreviousOneIsClosingKeepsItsStatusAndCanBeStopped() throws Exception {
+		CountDownLatch secondInStep = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		java.util.concurrent.atomic.AtomicInteger stepRuns = new java.util.concurrent.atomic.AtomicInteger();
+		java.util.concurrent.atomic.AtomicReference<SyncRun> second = new java.util.concurrent.atomic.AtomicReference<>();
+		doAnswer(inv -> {
+			if (stepRuns.incrementAndGet() == 2) {
+				secondInStep.countDown();
+				release.await(5, TimeUnit.SECONDS);
+			}
+			return null;
+		}).when(records).run(any());
+		// called while the first run is closing: its outcome is set, its handles are not yet cleared
+		doAnswer(inv -> {
+			if (second.get() == null)
+				second.set(service.start(SyncRun.Scope.UPLOAD, SyncRun.Trigger.ONLINE, "nurse", 12, "SERVER-KEY"));
+			return null;
+		}).when(pending).invalidate();
+
+		SyncRun first = service.start(SyncRun.Scope.UPLOAD, SyncRun.Trigger.MANUAL, "nurse", 12, "SERVER-KEY");
+		assertTrue(secondInStep.await(5, TimeUnit.SECONDS));
+
+		assertFalse(first.isRunning());
+		assertTrue(second.get() != first);
+		assertTrue(service.isRunning());
+		assertTrue(service.cancel());
+		release.countDown();
+	}
+
+	@Test
 	void aRunCanBeStoppedBetweenBatches() throws Exception {
 		CountDownLatch inStep = new CountDownLatch(1);
 		doAnswer(inv -> {

@@ -277,8 +277,13 @@ public class SyncJobService {
 			store.updateRun(run);
 			pendingCounter.invalidate();
 			lastRun = run;
-			activeContext = null;
-			activeRun = null;
+			synchronized (this) {
+				// the outcome is set before this point, so the next run may already have been started
+				if (activeRun == run) {
+					activeContext = null;
+					activeRun = null;
+				}
+			}
 			for (Consumer<SyncRun> listener : runListeners) {
 				try {
 					listener.accept(run);

@@ -194,6 +194,21 @@ class ConnectivityMonitorTest {
 	}
 
 	@Test
+	void aStartThatFailsBeforeARunExistsAlsoDelaysTheNextAutomaticStart() throws Exception {
+		long now = System.currentTimeMillis();
+		when(centralAuth.hasToken()).thenReturn(true);
+		when(job.start(any(), any(), any(), any(), any())).thenThrow(new IllegalArgumentException("vanID is missing"));
+
+		monitor.tryStart(SyncRun.Trigger.SCHEDULE, now);
+		verifyStarts(1, SyncRun.Trigger.SCHEDULE);
+		assertTrue(monitor.status().getBoolean("waitingAfterFailure"));
+
+		// about 5 minutes of waiting: a check 2 minutes later does not try again
+		monitor.tryStart(SyncRun.Trigger.SCHEDULE, now + 2 * MINUTE);
+		verifyStarts(1, SyncRun.Trigger.SCHEDULE);
+	}
+
+	@Test
 	void aRunThatGoesThroughOrARunAUserStartsClearsTheWait() throws Exception {
 		long now = System.currentTimeMillis();
 		monitor.onRunFinished(finished(SyncRun.Trigger.ONLINE, SyncRun.Outcome.INTERRUPTED));

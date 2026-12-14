@@ -203,6 +203,7 @@ public class RecordUploadStep implements SyncStep {
 			return waiting > 0;
 		} catch (Exception e) {
 			logger.warn("{}: not counted again after the document upload: {}", ut.getTableName(), e.getMessage());
+			ctx.finished(ut.item, SyncRun.ItemStatus.FAILED, "Table could not be read: " + e.getMessage());
 			return false;
 		}
 	}

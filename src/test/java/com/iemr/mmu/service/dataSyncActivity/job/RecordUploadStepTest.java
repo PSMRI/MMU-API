@@ -359,6 +359,19 @@ class RecordUploadStepTest {
 	}
 
 	@Test
+	void aDocumentTableThatCannotBeCountedAgainIsReportedAsFailed() throws Exception {
+		tables("tb_diagnostic_document");
+		when(repo.countPendingUpload("db_iemr", "tb_diagnostic_document")).thenReturn(0)
+				.thenThrow(new IllegalStateException("connection lost"));
+
+		planAndRun();
+
+		verify(http, never()).post(anyString(), anyString(), any());
+		assertEquals(SyncRun.ItemStatus.FAILED, item("tb_diagnostic_document").getStatus());
+		assertTrue(item("tb_diagnostic_document").getFirstReason().contains("connection lost"));
+	}
+
+	@Test
 	void aTableWithNothingWaitingIsSkippedAndNotRead() throws Exception {
 		tables("t_visit");
 		when(repo.countPendingUpload("db_iemr", "t_visit")).thenReturn(0);

@@ -169,7 +169,9 @@ public class ConnectivityMonitor {
 				return;
 			syncJobService.start(SyncRun.Scope.UPLOAD, trigger, null, null, null);
 		} catch (Exception e) {
+			// no run was created, so no run will end and report back: wait here before the next start
 			logger.warn("Automatic sync not started: {}", e.getMessage());
+			waitBeforeNextStart();
 		}
 	}
 
@@ -185,6 +187,10 @@ public class ConnectivityMonitor {
 		}
 		if (run.getOutcome() == SyncRun.Outcome.CANCELLED)
 			return;
+		waitBeforeNextStart();
+	}
+
+	private void waitBeforeNextStart() {
 		long base = retryDelaysMs[Math.min(failureCount.get(), retryDelaysMs.length - 1)];
 		// +/-20% so that many laptops do not all retry at the same moment after an outage
 		long delay = base <= 0 ? 0 : (long) (base * ThreadLocalRandom.current().nextDouble(0.8, 1.2));
