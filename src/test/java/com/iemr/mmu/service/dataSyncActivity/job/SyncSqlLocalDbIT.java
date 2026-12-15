@@ -216,7 +216,7 @@ class SyncSqlLocalDbIT {
 	void onAVanAnEditOfAnUploadedRowMakesItWaitAgain() throws Exception {
 		Integer triggers = jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.TRIGGERS"
 				+ " WHERE TRIGGER_NAME LIKE 'trg_sync_edit_%'", Integer.class);
-		assumeTrue(triggers != null && triggers > 0, "the edit triggers are not installed (AMRIT-DB dbiemr V167)");
+		assumeTrue(triggers != null && triggers > 0, "the edit triggers are not installed (AMRIT-DB dbiemr V166)");
 		String[] r = rowToPlayWith();
 		assumeTrue(r != null, "no table with a row");
 		SyncRunStore store = new SyncRunStore();
@@ -252,7 +252,7 @@ class SyncSqlLocalDbIT {
 		SyncRun run = new SyncRun(SyncRun.Scope.UPLOAD, SyncRun.Trigger.MANUAL, "sync-it",
 				System.currentTimeMillis());
 		store.insertRun(run);
-		assertTrue(run.getId() > 0, "t_sync_run exists and gave the run an id (AMRIT-DB dbiemr V166)");
+		assertTrue(run.getId() > 0, "t_sync_run exists and gave the run an id (AMRIT-DB dbiemr V165)");
 		try {
 			SyncContext ctx = new SyncContext(run, store, 1, "sync-it", null);
 			SyncRun.Item documents = ctx.addItem(SyncRun.STEP_DOCUMENTS, null, "Documents", null, null, 2);

@@ -155,7 +155,7 @@ public class SyncRunStore {
 	}
 
 	/**
-	 * Tells the database that this server is a van: the edit triggers (AMRIT-DB dbiemr V167, dbidentity V44)
+	 * Tells the database that this server is a van: the edit triggers (AMRIT-DB dbiemr V166, dbidentity V44)
 	 * then set an uploaded row back to waiting when it is edited. On the central server this is never called and
 	 * the triggers do nothing.
 	 */
