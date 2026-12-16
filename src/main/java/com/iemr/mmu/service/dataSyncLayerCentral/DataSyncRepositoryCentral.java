@@ -23,9 +23,12 @@ package com.iemr.mmu.service.dataSyncLayerCentral;
 
 import java.sql.Timestamp;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import javax.sql.DataSource;
 
@@ -171,6 +174,27 @@ public class DataSyncRepositoryCentral {
             logger.error("Error checking record presence: {}", e.getMessage(), e);
             throw new RuntimeException("Failed to check record existence: " + e.getMessage(), e);
         }
+    }
+
+    private final Map<String, Set<String>> columnNamesByTable = new ConcurrentHashMap<>();
+
+    /**
+     * Lower-case column names of a central table, read once per table and kept for the life of the service.
+     */
+    public Set<String> getColumnNamesLowerCase(String schemaName, String tableName) {
+        if (!isValidSchemaName(schemaName) || !isValidDatabaseIdentifierCharacter(tableName)) {
+            throw new IllegalArgumentException("Invalid identifiers provided.");
+        }
+        String key = schemaName.toLowerCase(Locale.ROOT) + "." + tableName.toLowerCase(Locale.ROOT);
+        return columnNamesByTable.computeIfAbsent(key, k -> {
+            List<String> names = getJdbcTemplate().queryForList(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    String.class, schemaName, tableName);
+            Set<String> lower = new HashSet<>();
+            for (String name : names)
+                lower.add(name.toLowerCase(Locale.ROOT));
+            return lower;
+        });
     }
 
     /**
