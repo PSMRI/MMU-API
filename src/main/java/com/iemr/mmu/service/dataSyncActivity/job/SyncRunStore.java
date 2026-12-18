@@ -253,4 +253,29 @@ public class SyncRunStore {
 		}
 		return new ArrayList<>(runs.values());
 	}
+
+	/** The key of a section in {@link #lastSentBySection()}: its step and group. */
+	static String sectionKey(String step, String groupName) {
+		return step + "|" + (groupName == null ? "" : groupName);
+	}
+
+	/**
+	 * When each section last had something accepted by the central server, in milliseconds, from the kept
+	 * history. A section with nothing accepted in that time has no entry.
+	 */
+	public Map<String, Long> lastSentBySection() {
+		Map<String, Long> lastSent = new LinkedHashMap<>();
+		try {
+			for (Map<String, Object> r : jdbc().queryForList(
+					"SELECT Step, GroupName, MAX(FinishedAt) AS LastSent FROM db_iemr.t_sync_run_item"
+							+ " WHERE Accepted > 0 AND FinishedAt IS NOT NULL GROUP BY Step, GroupName")) {
+				long at = millis(r.get("LastSent"));
+				if (at > 0)
+					lastSent.put(sectionKey((String) r.get("Step"), (String) r.get("GroupName")), at);
+			}
+		} catch (Exception e) {
+			logger.warn("Last sent times not read: {}", e.getMessage());
+		}
+		return lastSent;
+	}
 }

@@ -23,6 +23,7 @@ package com.iemr.mmu.service.dataSyncActivity.job;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -93,6 +94,8 @@ public class SyncJobService {
 	private volatile SyncContext activeContext;
 	private volatile Future<?> activeFuture;
 	private volatile SyncRun lastRun;
+	// when each section last sent something; read again after a run has finished
+	private volatile Map<String, Long> lastSent;
 	private final List<Consumer<SyncRun>> runListeners = new CopyOnWriteArrayList<>();
 
 	// own thread: a long upload must not hold a request thread or the shared scheduler thread
@@ -276,6 +279,7 @@ public class SyncJobService {
 			run.setFinishedAt(now);
 			store.updateRun(run);
 			pendingCounter.invalidate();
+			lastSent = null;
 			lastRun = run;
 			synchronized (this) {
 				// the outcome is set before this point, so the next run may already have been started
@@ -329,10 +333,27 @@ public class SyncJobService {
 			logger.debug("BenID status not available: {}", e.getMessage());
 		}
 		SyncRun run = activeRun;
-		s.put("run", run == null ? JSONObject.NULL : run.toJson());
+		s.put("run", run == null ? JSONObject.NULL : withLastSent(run.toJson()));
 		SyncRun last = getLastRun();
-		s.put("lastRun", last == null ? JSONObject.NULL : last.toJson());
+		s.put("lastRun", last == null ? JSONObject.NULL : withLastSent(last.toJson()));
 		return s;
+	}
+
+	/** Adds to every section of the run when it last sent something: lastSentAt, null when not known. */
+	private JSONObject withLastSent(JSONObject run) {
+		Map<String, Long> times = lastSent;
+		if (times == null) {
+			times = store.lastSentBySection();
+			lastSent = times;
+		}
+		JSONArray sections = run.optJSONArray("sections");
+		for (int n = 0; sections != null && n < sections.length(); n++) {
+			JSONObject section = sections.getJSONObject(n);
+			Long at = times.get(SyncRunStore.sectionKey(section.optString("step"),
+					section.isNull("name") ? null : section.getString("name")));
+			section.put("lastSentAt", at == null ? JSONObject.NULL : at);
+		}
+		return run;
 	}
 
 	/** Small status for the header indicator. */
