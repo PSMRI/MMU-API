@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import com.iemr.mmu.service.dataSyncActivity.job.CentralTimeouts;
 import org.json.JSONObject;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -238,7 +239,7 @@ public class DownloadDataFromServerTransactionalImpl implements DownloadDataFrom
 		Integer facilityID = masterVanRepo.getFacilityID(vanID);
 		if (facilityID != null) {
 
-			RestTemplate restTemplate = new RestTemplate();
+			RestTemplate restTemplate = CentralTimeouts.apply(new RestTemplate());
 			SyncUploadDataDigester syncUploadDataDigester = new SyncUploadDataDigester(schemaName, tableName,
 					facilityID);
 
@@ -263,7 +264,7 @@ public class DownloadDataFromServerTransactionalImpl implements DownloadDataFrom
 			String ServerAuthorization, String token) throws Exception {
 
 		int result = 0;
-		RestTemplate restTemplate = new RestTemplate();
+		RestTemplate restTemplate = CentralTimeouts.apply(new RestTemplate());
 		SyncUploadDataDigester syncUploadDataDigester = new SyncUploadDataDigester(schemaName, tableName, ids);
 
 		HttpEntity<Object> request = RestTemplateUtil.createRequestEntity(syncUploadDataDigester, ServerAuthorization, token);

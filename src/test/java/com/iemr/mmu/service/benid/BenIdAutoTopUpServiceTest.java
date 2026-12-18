@@ -72,6 +72,8 @@ class BenIdAutoTopUpServiceTest {
 
 		service = new BenIdAutoTopUpService();
 		ReflectionTestUtils.setField(service, "centralAuthService", centralAuth);
+		ReflectionTestUtils.setField(service, "stopTBLaptop", true);
+		ReflectionTestUtils.setField(service, "stopTBVanID", 403);
 		ReflectionTestUtils.setField(service, "benGenUrlCentral", GENERATE);
 		ReflectionTestUtils.setField(service, "benImportUrlLocal", IMPORT);
 		ReflectionTestUtils.setField(service, "benCheckUrlLocal", COUNT);
