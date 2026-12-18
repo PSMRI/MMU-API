@@ -379,4 +379,42 @@ class SyncJobServiceTest {
 		service.init();
 		verify(store).enableEditResync();
 	}
+
+	@Test
+	void everySectionOfTheStatusSaysWhenItLastSentSomething() throws Exception {
+		doAnswer(inv -> {
+			SyncContext ctx = inv.getArgument(0);
+			ctx.finished(ctx.addItem(SyncRun.STEP_RECORDS, 1, "Visit", "db_iemr", "t_visit", 0));
+			ctx.finished(ctx.addItem(SyncRun.STEP_RECORDS, 2, "Consent", "db_identity", "cm_consent", 0));
+			return null;
+		}).when(records).run(any());
+		when(store.lastSentBySection()).thenReturn(java.util.Map.of("RECORDS|Visit", 1700000000000L));
+		runWithKey();
+
+		org.json.JSONArray sections = service.status().getJSONObject("lastRun").getJSONArray("sections");
+		JSONObject visit = null, consent = null;
+		for (int n = 0; n < sections.length(); n++) {
+			JSONObject section = sections.getJSONObject(n);
+			if ("Visit".equals(section.optString("name")))
+				visit = section;
+			if ("Consent".equals(section.optString("name")))
+				consent = section;
+		}
+		assertEquals(1700000000000L, visit.getLong("lastSentAt"));
+		assertTrue(consent.has("lastSentAt") && consent.isNull("lastSentAt"));
+	}
+
+	@Test
+	void theLastSentTimesAreReadAgainAfterARun() throws Exception {
+		service.status();
+		service.status();
+		verify(store, org.mockito.Mockito.times(0)).lastSentBySection();
+
+		runWithKey();
+		service.status();
+		service.status();
+		runWithKey();
+		service.status();
+		verify(store, org.mockito.Mockito.times(2)).lastSentBySection();
+	}
 }
