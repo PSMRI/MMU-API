@@ -28,7 +28,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -379,7 +381,8 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
     String vanAutoIncColumnName = syncUploadDataDigester.getVanAutoIncColumnName();
     String schemaName = syncUploadDataDigester.getSchemaName();
     Integer facilityIDFromDigester = syncUploadDataDigester.getFacilityID();
-    String serverColumns = syncUploadDataDigester.getServerColumns();
+    String serverColumns = withCentralSyncColumns(schemaName, syncTableName,
+            syncUploadDataDigester.getServerColumns());
     logger.info("Facility ID from digester="+facilityIDFromDigester);
     int vanSerialIndex = Arrays.asList(serverColumns.split(",")).indexOf(vanAutoIncColumnName);
     List<String> serverColumnsList = Arrays.asList(serverColumns.split(","));
@@ -427,8 +430,8 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
         String vanID = vanIDRaw != null ? String.valueOf(vanIDRaw) : null;
         int syncFacilityID = 0;
 
-        cleanRecord.put("SyncedBy", syncUploadDataDigester.getSyncedBy());
-        cleanRecord.put("SyncedDate", String.valueOf(LocalDateTime.now()));
+        stampCentralSyncValues(cleanRecord, serverColumnsList, syncUploadDataDigester.getSyncedBy(),
+                String.valueOf(LocalDateTime.now()));
 
         if (facilityIDFromDigester != null) {
             switch (syncTableName.toLowerCase()) {
@@ -907,6 +910,72 @@ private boolean performGenericTableSync(SyncUploadDataDigester syncUploadDataDig
     private static Object firstOf(Map<String, Object> record, String name, String stopTbName) {
         Object value = record.get(name);
         return value != null ? value : record.get(stopTbName);
+    }
+
+    /** Set by central on every uploaded row (see performGenericTableSync), whatever the van's list holds. */
+    static final List<String> CENTRAL_SYNC_COLUMNS = List.of("SyncedDate", "SyncedBy");
+
+    /**
+     * The van's column list, plus SyncedDate / SyncedBy when the list lacks them and the central table has them.
+     * Some camp laptops have a hand-made m_synctabledetail without these columns, so central's sync time was
+     * dropped for their rows (AMM-2492). Lists that already hold them are returned unchanged.
+     */
+    private String withCentralSyncColumns(String schemaName, String tableName, String serverColumns) {
+        if (serverColumns == null || serverColumns.isBlank() || !lacksAnyCentralSyncColumn(serverColumns))
+            return serverColumns;
+        try {
+            return withCentralSyncColumns(serverColumns,
+                    dataSyncRepositoryCentral.getColumnNamesLowerCase(schemaName, tableName));
+        } catch (Exception e) {
+            logger.warn("{}.{}: could not read central columns, sync time not added: {}", schemaName, tableName,
+                    e.getMessage());
+            return serverColumns;
+        }
+    }
+
+    /**
+     * Puts central's sync user and time on the row under every spelling the van's list uses: the Stop TB and form
+     * tables list "Syncedby", and a map lookup is case-sensitive, so the van's own (empty) value was saved.
+     */
+    static void stampCentralSyncValues(Map<String, Object> record, List<String> serverColumns, String syncedBy,
+            String syncedDate) {
+        record.put("SyncedBy", syncedBy);
+        record.put("SyncedDate", syncedDate);
+        for (String column : serverColumns) {
+            String name = column.trim();
+            if (name.equalsIgnoreCase("SyncedBy"))
+                record.put(name, syncedBy);
+            else if (name.equalsIgnoreCase("SyncedDate"))
+                record.put(name, syncedDate);
+        }
+    }
+
+    static boolean lacksAnyCentralSyncColumn(String serverColumns) {
+        List<String> columns = Arrays.asList(serverColumns.split(","));
+        for (String name : CENTRAL_SYNC_COLUMNS) {
+            if (!hasColumnIgnoreCase(columns, name))
+                return true;
+        }
+        return false;
+    }
+
+    static String withCentralSyncColumns(String serverColumns, Set<String> centralColumnsLowerCase) {
+        List<String> columns = Arrays.asList(serverColumns.split(","));
+        StringBuilder result = new StringBuilder(serverColumns);
+        for (String name : CENTRAL_SYNC_COLUMNS) {
+            if (!hasColumnIgnoreCase(columns, name)
+                    && centralColumnsLowerCase.contains(name.toLowerCase(Locale.ROOT)))
+                result.append(',').append(name);
+        }
+        return result.toString();
+    }
+
+    private static boolean hasColumnIgnoreCase(List<String> columns, String name) {
+        for (String column : columns) {
+            if (column.trim().equalsIgnoreCase(name))
+                return true;
+        }
+        return false;
     }
 
     private static boolean hasColumn(List<String> columns, String name) {

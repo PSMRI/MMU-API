@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.iemr.mmu.service.dataSyncActivity.job.CentralTimeouts;
 import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -383,7 +384,7 @@ public class DownSyncDataFromServerImpl implements DownSyncDataFromServer {
 		DownSyncDataDigester digester = DownSyncDataDigester.forDownload(tableDetail, serverColumnName, vanID,
 				providerServiceMapID, lastFetchedID, batchSize);
 
-		RestTemplate restTemplate = new RestTemplate();
+		RestTemplate restTemplate = CentralTimeouts.apply(new RestTemplate());
 		HttpEntity<Object> request = RestTemplateUtil.createRequestEntity(digester, serverAuthorization,
 				DATA_SYNC_CALL);
 		ResponseEntity<String> response = restTemplate.exchange(downSyncDataUrl, HttpMethod.POST, request, String.class);
@@ -905,7 +906,7 @@ public class DownSyncDataFromServerImpl implements DownSyncDataFromServer {
 		if (acks == null || acks.isEmpty())
 			return;
 
-		RestTemplate restTemplate = new RestTemplate();
+		RestTemplate restTemplate = CentralTimeouts.apply(new RestTemplate());
 		int acknowledged = 0;
 
 		for (int from = 0; from < acks.size(); from += ACK_BATCH_SIZE) {
