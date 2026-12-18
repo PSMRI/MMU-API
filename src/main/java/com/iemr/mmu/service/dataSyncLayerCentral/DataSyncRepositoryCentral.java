@@ -1,5 +1,5 @@
 /*
-* AMRIT – Accessible Medical Records via Integrated Technology
+* AMRIT – Accessible Medical Records via Integrated Technologies
 * Integrated EHR (Electronic Health Records) Solution
 *
 * Copyright (C) "Piramal Swasthya Management and Research Institute"
@@ -92,7 +92,13 @@ public class DataSyncRepositoryCentral {
             // t_question_option, t_question_validation, t_option_condition, t_section_question)
             // are seeded once at startup and deliberately NOT registered here — they're
             // reference data, not per-van transactional records.
-            "t_form_response", "t_section_response", "t_question_response");
+            "t_form_response", "t_section_response", "t_question_response",
+            // Consent manager (DPDPA, Consent-API feature 011): consents, purpose decisions, guardians, proofs,
+            // SMS records, access grants and the audit log, captured offline on the van by its local Consent-API.
+            // Registered in AMRIT-DB dbidentity V41 (group "Consent"). Notices, purposes and the project consent
+            // configuration only come down (downsync MASTER) and are not uploaded.
+            "cm_consent", "cm_consent_purpose", "cm_guardian_link", "cm_consent_evidence",
+            "cm_consent_notification", "cm_access_grant", "cm_audit_log");
 
     private boolean isValidDatabaseIdentifierCharacter(String identifier) {
         return identifier != null && identifier.matches("^[a-zA-Z_][a-zA-Z0-9_]*$");

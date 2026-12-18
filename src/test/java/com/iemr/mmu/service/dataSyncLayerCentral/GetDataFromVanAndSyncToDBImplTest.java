@@ -1,5 +1,5 @@
 /*
-* AMRIT – Accessible Medical Records via Integrated Technology 
+* AMRIT – Accessible Medical Records via Integrated Technologies 
 * Integrated EHR (Electronic Health Records) Solution 
 *
 * Copyright (C) "Piramal Swasthya Management and Research Institute" 
@@ -169,6 +169,51 @@ class GetDataFromVanAndSyncToDBImplTest {
 			verify(dataSyncRepositoryCentral).syncDataToCentralDB(anyString(), anyString(), any(), query.capture(),
 					any());
 			assertTrue(query.getValue().contains("AND VanID = ?"), query.getValue());
+		}
+
+		@Test
+		void syncDataToServer_appliesConsentUpdatesBeforeInserts() throws Exception {
+			when(dataSyncRepositoryCentral.checkRecordIsAlreadyPresentOrNot(anyString(), anyString(), anyString(),
+					anyString(), anyString(), anyInt())).thenReturn(1, 0);
+			when(dataSyncRepositoryCentral.syncDataToCentralDB(anyString(), anyString(), any(), anyString(), any()))
+					.thenReturn(new int[] { 1 });
+			String superseded = "{\"VanSerialNo\":1,\"VanID\":2,\"BeneficiaryRegID\":3}";
+			String current = "{\"VanSerialNo\":2,\"VanID\":2,\"BeneficiaryRegID\":3}";
+
+			String response = service.syncDataToServer(request("cm_consent_purpose", superseded + "," + current),
+					"auth");
+
+			assertTrue(response.contains("\"success\":true"), response);
+			ArgumentCaptor<String> query = ArgumentCaptor.forClass(String.class);
+			verify(dataSyncRepositoryCentral, org.mockito.Mockito.times(2)).syncDataToCentralDB(anyString(),
+					anyString(), any(), query.capture(), any());
+			assertTrue(query.getAllValues().get(0).startsWith("UPDATE"), query.getAllValues().get(0));
+			assertTrue(query.getAllValues().get(1).startsWith("INSERT"), query.getAllValues().get(1));
+		}
+
+		@Test
+		void syncDataToServer_appliesOtherInsertsBeforeUpdates() throws Exception {
+			when(dataSyncRepositoryCentral.checkRecordIsAlreadyPresentOrNot(anyString(), anyString(), anyString(),
+					anyString(), anyString(), anyInt())).thenReturn(1, 0);
+			when(dataSyncRepositoryCentral.syncDataToCentralDB(anyString(), anyString(), any(), anyString(), any()))
+					.thenReturn(new int[] { 1 });
+			String first = "{\"VanSerialNo\":1,\"VanID\":2,\"BeneficiaryRegID\":3}";
+			String second = "{\"VanSerialNo\":2,\"VanID\":2,\"BeneficiaryRegID\":3}";
+
+			service.syncDataToServer(request("t_benvisitdetail", first + "," + second), "auth");
+
+			ArgumentCaptor<String> query = ArgumentCaptor.forClass(String.class);
+			verify(dataSyncRepositoryCentral, org.mockito.Mockito.times(2)).syncDataToCentralDB(anyString(),
+					anyString(), any(), query.capture(), any());
+			assertTrue(query.getAllValues().get(0).startsWith("INSERT"), query.getAllValues().get(0));
+			assertTrue(query.getAllValues().get(1).startsWith("UPDATE"), query.getAllValues().get(1));
+		}
+
+		@Test
+		void updatesFirstOnlyForConsentTables() {
+			assertTrue(GetDataFromVanAndSyncToDBImpl.updatesFirst("cm_audit_log"));
+			assertTrue(!GetDataFromVanAndSyncToDBImpl.updatesFirst("t_benvisitdetail"));
+			assertTrue(!GetDataFromVanAndSyncToDBImpl.updatesFirst(null));
 		}
 
 		@Test
