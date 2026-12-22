@@ -148,4 +148,49 @@ class CentralHttpTest {
 		assertFalse(CentralHttp.isSessionExpired(OK));
 		assertFalse(CentralHttp.isSessionExpired("<html>"));
 	}
+
+	@Test
+	void aStopDoesNotWaitForARequestThatIsOnItsWay() throws Exception {
+		java.util.concurrent.CountDownLatch sent = new java.util.concurrent.CountDownLatch(1);
+		java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+		when(rest.exchange(eq(URL), eq(HttpMethod.POST), any(), eq(String.class))).thenAnswer(inv -> {
+			sent.countDown();
+			// a request that central takes a long time to answer
+			release.await(30, java.util.concurrent.TimeUnit.SECONDS);
+			return new ResponseEntity<>(OK, HttpStatus.OK);
+		});
+		SyncContext ctx = ctx(null);
+		java.util.concurrent.ExecutorService caller = java.util.concurrent.Executors.newSingleThreadExecutor();
+		try {
+			java.util.concurrent.Future<String> call = caller.submit(() -> http.post(URL, "{}", ctx));
+			assertTrue(sent.await(5, java.util.concurrent.TimeUnit.SECONDS));
+			long asked = System.currentTimeMillis();
+			ctx.cancel();
+			java.util.concurrent.ExecutionException e = assertThrows(java.util.concurrent.ExecutionException.class,
+					() -> call.get(5, java.util.concurrent.TimeUnit.SECONDS));
+			assertTrue(e.getCause() instanceof SyncCancelledException);
+			assertTrue(System.currentTimeMillis() - asked < 3000);
+
+			// the next run's request goes out only after the one left behind has ended
+			java.util.concurrent.Future<String> next = caller.submit(() -> http.post(URL, "{}", ctx(null)));
+			assertThrows(java.util.concurrent.TimeoutException.class,
+					() -> next.get(CentralHttp.STOP_CHECK_MS * 3, java.util.concurrent.TimeUnit.MILLISECONDS));
+			org.mockito.Mockito.verify(rest, org.mockito.Mockito.times(1)).exchange(eq(URL), eq(HttpMethod.POST),
+					any(), eq(String.class));
+			release.countDown();
+			assertEquals(OK, next.get(5, java.util.concurrent.TimeUnit.SECONDS));
+		} finally {
+			release.countDown();
+			caller.shutdownNow();
+		}
+	}
+
+	@Test
+	void aRunThatIsNotStoppedWaitsForASlowAnswer() throws Exception {
+		when(rest.exchange(eq(URL), eq(HttpMethod.POST), any(), eq(String.class))).thenAnswer(inv -> {
+			Thread.sleep(CentralHttp.STOP_CHECK_MS * 3);
+			return new ResponseEntity<>(OK, HttpStatus.OK);
+		});
+		assertEquals(OK, http.post(URL, "{}", ctx(null)));
+	}
 }
