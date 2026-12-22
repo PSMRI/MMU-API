@@ -284,7 +284,8 @@ public class RecordUploadStep implements SyncStep {
 	 * @return null to go on with the table; a reason when the rest of the table is left for the next run
 	 */
 	private String sendBatch(SyncContext ctx, UploadTable ut, Integer facilityID, String keyColumn,
-			String lastModColumn, List<Map<String, Object>> batch) throws SyncInterruptedException {
+			String lastModColumn, List<Map<String, Object>> batch)
+			throws SyncInterruptedException, SyncCancelledException {
 		String schema = ut.getSchemaName();
 		String table = ut.getTableName();
 		List<Map<String, Object>> rows = new ArrayList<>(batch.size());

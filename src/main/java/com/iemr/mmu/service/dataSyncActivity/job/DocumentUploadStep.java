@@ -229,7 +229,7 @@ public class DocumentUploadStep implements SyncStep {
 	 *         documents are left for the next run
 	 */
 	private String sendBatch(SyncContext ctx, SyncRun.Item item, List<Map<String, Object>> payload)
-			throws SyncInterruptedException {
+			throws SyncInterruptedException, SyncCancelledException {
 		String body = centralHttp.post(diagnosticDocumentUploadUrl, new Gson().toJson(payload), ctx);
 
 		List<Map<String, Object>> acks;
