@@ -33,6 +33,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import com.iemr.mmu.service.dataSyncActivity.job.CentralTimeouts;
 import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -199,7 +200,7 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 			if (stopTBLaptop)
 				fullDownloadForLineAndVanMasters(syncDownloadMaster);
 			// initializing RestTemplate
-			RestTemplate restTemplate = new RestTemplate();
+			RestTemplate restTemplate = CentralTimeouts.apply(new RestTemplate());
 			// Provide the required second argument, e.g., an empty string or appropriate authorization token
 			HttpEntity<Object> request = RestTemplateUtil.createRequestEntity(syncDownloadMaster, ServerAuthorization, "datasync");
 			// Call rest-template to call API to download master data for given table
@@ -344,6 +345,15 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		}
 	}
 	
+	/** Master download counters for the sync job: tables to download, tables done, tables that failed. */
+	public static int[] getDownloadCounts() {
+		return new int[] { totalCounter, progressCounter, failedCounter };
+	}
+
+	public static String getFailedMasterNames() {
+		return failedMasters == null ? "" : failedMasters.toString();
+	}
+
 	public Map<String, Object> getDownloadStatus() {
 		Map<String, Object> resultMap = new HashMap<>();
 		resultMap.put("percentage", Math
@@ -371,7 +381,7 @@ import com.iemr.mmu.utils.mapper.InputMapper;
         logger.info("Extracted vanID from original request: " + vanID);
 
 		// Rest template
-		RestTemplate restTemplate = new RestTemplate();
+		RestTemplate restTemplate = CentralTimeouts.apply(new RestTemplate());
 		HttpEntity<Object> request = RestTemplateUtil.createRequestEntity(requestOBJ, ServerAuthorization,"datasync");
 		logger.info("request obj check="+requestOBJ);
 		// Call rest-template to call central API to generate UNIQUE ID at central

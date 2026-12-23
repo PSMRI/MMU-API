@@ -53,7 +53,8 @@ import jakarta.annotation.PreDestroy;
 /**
  * Keeps the local BenID pool filled without anyone clicking "Generate BenID".
  *
- * Runs only on StopTB laptops (stoptb.enforce.vanid=true and stoptb.van.id>0).
+ * Runs on StopTB laptops (stoptb.enforce.vanid=true and stoptb.van.id>0) and on vans with automatic sync
+ * (sync.auto.enabled=true).
  * Pool empty -> bootstrap size; pool below lower limit -> batch size. IDs
  * received from central are written to a pending file before the local import,
  * so a failed import is retried with the same IDs instead of reserving new ones.
@@ -71,6 +72,15 @@ public class BenIdAutoTopUpService {
 
 	@Autowired
 	private CentralAuthService centralAuthService;
+
+	@Value("${stoptb.enforce.vanid:false}")
+	private boolean stopTBLaptop;
+
+	@Value("${stoptb.van.id:0}")
+	private int stopTBVanID;
+
+	@Value("${sync.auto.enabled:false}")
+	private boolean syncAutoEnabled;
 
 	@Value("${benGenUrlCentral:}")
 	private String benGenUrlCentral;
@@ -145,7 +155,15 @@ public class BenIdAutoTopUpService {
 		background.submit(task);
 	}
 
-	/** Regular check; does nothing on central or non-StopTB deployments. */
+	/**
+	 * The pool is kept filled automatically on StopTB laptops, and on any other van that has automatic sync
+	 * switched on. Both need the central connection.
+	 */
+	public boolean isAutoTopUpEnabled() {
+		return centralAuthService.isEnabled() && ((stopTBLaptop && stopTBVanID > 0) || syncAutoEnabled);
+	}
+
+	/** Regular check; does nothing on central or where the automatic top-up is off. */
 	@Scheduled(initialDelayString = "${benid.autoTopUp.initialDelayMs:120000}", fixedDelayString = "${benid.autoTopUp.checkIntervalMs:300000}")
 	public void scheduledCheck() {
 		runOnce(false);
@@ -153,13 +171,13 @@ public class BenIdAutoTopUpService {
 
 	/** Run straight away (after a login or a Data Sync), in the background. */
 	public void triggerNow() {
-		if (centralAuthService.isEnabled()) {
+		if (isAutoTopUpEnabled()) {
 			background.submit(() -> runOnce(true));
 		}
 	}
 
 	private void runOnce(boolean ignoreBackoff) {
-		if (!centralAuthService.isEnabled()) {
+		if (!isAutoTopUpEnabled()) {
 			return;
 		}
 		if (!ignoreBackoff && System.currentTimeMillis() < nextAttemptAt) {
@@ -346,7 +364,10 @@ public class BenIdAutoTopUpService {
 
 	public JSONObject status() {
 		JSONObject s = new JSONObject();
+		// enabled: the laptop keeps a central connection (the login captures it); autoTopUp: the pool is refilled
+		// automatically
 		s.put("enabled", centralAuthService.isEnabled());
+		s.put("autoTopUp", isAutoTopUpEnabled());
 		if (!centralAuthService.isEnabled()) {
 			return s;
 		}

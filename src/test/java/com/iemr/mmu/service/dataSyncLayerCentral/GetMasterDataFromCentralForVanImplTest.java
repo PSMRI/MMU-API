@@ -40,6 +40,9 @@ class GetMasterDataFromCentralForVanImplTest {
     @Mock
     private DataSyncRepositoryCentral dataSyncRepositoryCentral;
 
+    @Mock
+    private DataSyncRepositoryCentralDownload dataSyncRepositoryCentralDownload;
+
     @Test
     void testGetMasterDataForVan_valid() throws Exception {
         SyncDownloadMaster obj = mock(SyncDownloadMaster.class);
@@ -55,7 +58,7 @@ class GetMasterDataFromCentralForVanImplTest {
         Map<String, Object> row = new HashMap<>();
         row.put("key", "value");
         mockList.add(row);
-        when(dataSyncRepositoryCentral.getMasterDataFromTable(anyString(), anyString(), anyString(), anyString(), any(Timestamp.class), anyInt(), anyInt())).thenReturn(mockList);
+        when(dataSyncRepositoryCentralDownload.getMasterDataFromTable(anyString(), anyString(), anyString(), anyString(), any(Timestamp.class), anyInt(), anyInt())).thenReturn(mockList);
         String result = service.getMasterDataForVan(obj);
         assertNotNull(result);
         assertTrue(result.contains("key"));
