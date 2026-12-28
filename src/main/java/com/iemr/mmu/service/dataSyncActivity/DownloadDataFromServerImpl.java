@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -94,6 +95,8 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		private static StringBuilder failedMasters;
 		// master table to the reason somebody has to look at (STOP-966)
 		private static final Map<String, String> failedReasons = new ConcurrentHashMap<>();
+		// what somebody has to do although the download went on (STOP-966)
+		private static final List<String> warnings = new CopyOnWriteArrayList<>();
 
 
 	//	private static int successCounter;
@@ -139,6 +142,7 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 
 			failedMasters = new StringBuilder();
 			failedReasons.clear();
+			warnings.clear();
 	//		successCounter = 0;
 			failedCounter = 0;
 
@@ -267,8 +271,9 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 	static void fullDownloadForLineAndVanMasters(SyncDownloadMaster table) {
 		if ("P".equalsIgnoreCase(table.getMasterType()) || "V".equalsIgnoreCase(table.getMasterType()))
 			table.setLastDownloadDate(null);
-		// STOP-966: all users are needed to tell which users of this laptop central does not have
-		if (isUserMaster(table))
+		// STOP-966: all users are needed to tell which users of this laptop central does not have, and all roles to
+		// tell which of them were made on this laptop
+		if (isUserMaster(table) || UserMasterDownloadService.ROLE_MAPPING_TABLE.equalsIgnoreCase(table.getTableName()))
 			table.setLastDownloadDate(null);
 	}
 
@@ -306,8 +311,10 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 			if (!"A".equalsIgnoreCase(syncDownloadMaster.getMasterType()))
 				throw new UserMasterRejectedException(
 						"The user list of central is not complete: the user master must have MasterType A");
-			userIdsChanged = userMasterDownloadService.saveCentralUsers(syncDownloadMaster.getVanColumnName(),
-					masterDataList, syncDownloadMaster.getVanID());
+			UserMasterDownloadService.Result result = userMasterDownloadService.saveCentralUsers(
+					syncDownloadMaster.getVanColumnName(), masterDataList, syncDownloadMaster.getVanID());
+			userIdsChanged = result.userIdsChanged();
+			warnings.addAll(result.warnings());
 			return syncDownloadMasterRepo.updateTableSyncDownloadMasterForLastDownloadDate(
 					syncDownloadMaster.getDownloadMasterTableID()) > 0 ? 1 : 0;
 		}
@@ -317,7 +324,7 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		if (masterDataList != null && query != null) {
 			if (stopTBLaptop && UserMasterDownloadService.ROLE_MAPPING_TABLE
 					.equalsIgnoreCase(syncDownloadMaster.getTableName()))
-				userMasterDownloadService.freeRoleMappingIds(syncDownloadMaster.getVanColumnName(), masterDataList);
+				userMasterDownloadService.prepareRoleMappings(syncDownloadMaster.getVanColumnName(), masterDataList);
 			int[] i = dataSyncRepository.updateLatestMasterInLocal(query, masterDataList);
 			if (i.length == masterDataList.size()) {
 				int j = syncDownloadMasterRepo.updateTableSyncDownloadMasterForLastDownloadDate(
@@ -416,6 +423,13 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		return new int[] { totalCounter, progressCounter, failedCounter };
 	}
 
+	/** What somebody has to do after the download: why masters were rejected, then the warnings. Empty when nothing. */
+	public static String getReasonsAndWarnings() {
+		List<String> texts = new ArrayList<>(failedReasons.values());
+		texts.addAll(warnings);
+		return String.join("; ", texts);
+	}
+
 	public static String getFailedMasterNames() {
 		return failedMasters == null ? "" : failedMasters.toString();
 	}
@@ -427,6 +441,7 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		resultMap.put("failedMasterCount", DownloadDataFromServerImpl.failedCounter);
 		resultMap.put("failedMasters", DownloadDataFromServerImpl.failedMasters);
 		resultMap.put("failedReasons", DownloadDataFromServerImpl.failedReasons);
+		resultMap.put("warnings", DownloadDataFromServerImpl.warnings);
 
 		return resultMap;
 	}

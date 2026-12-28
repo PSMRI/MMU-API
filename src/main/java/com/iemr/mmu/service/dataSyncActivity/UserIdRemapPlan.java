@@ -36,21 +36,18 @@ import java.util.Set;
  * local one. A user created on the laptop has a laptop-made ID that belongs to somebody else on central.
  * <ul>
  * <li>central has the user (same user name): the user gets central's ID</li>
- * <li>central does not have the user: the user gets an ID from this van's reserved block, which central never
- * hands out</li>
- * <li>same user name but another employee ID: may be another person, so it is a conflict that somebody has to
- * solve. With a conflict no user may be changed</li>
+ * <li>central does not have the user and does not use the ID: the user stays as it is, with a warning. Once the
+ * user is created on central, the next download gives it central's ID</li>
+ * <li>central does not have the user, but another user of central has the ID: a conflict</li>
+ * <li>same user name but another employee ID: may be another person, so it is a conflict</li>
  * </ul>
+ * Somebody has to solve a conflict. Until then no user may be changed.
+ * <p>
  * The phone is not compared: many users have the same dummy number.
  * <p>
  * No database access here, only the rules.
  */
 final class UserIdRemapPlan {
-
-	/** Far above central's IDs and inside a signed INT, also on the tablet. */
-	static final int RESERVED_START = 100_000_000;
-	static final int RESERVED_PER_VAN = 1000;
-	private static final long RESERVED_END = 2_000_000_000L;
 
 	/** What is compared of a user. createdDate as text, null when not known. */
 	record User(int id, String userName, String employeeId, String createdDate) {
@@ -58,12 +55,13 @@ final class UserIdRemapPlan {
 
 	private final Map<Integer, Integer> moves = new LinkedHashMap<>();
 	private final List<String> conflicts = new ArrayList<>();
+	private final List<String> warnings = new ArrayList<>();
 	private final Set<Integer> notOnCentral = new HashSet<>();
 
 	private UserIdRemapPlan() {
 	}
 
-	static UserIdRemapPlan build(Collection<User> localUsers, Collection<User> centralUsers, Integer vanID) {
+	static UserIdRemapPlan build(Collection<User> localUsers, Collection<User> centralUsers) {
 		Map<Integer, User> centralById = new HashMap<>();
 		Map<String, User> centralByName = new HashMap<>();
 		for (User c : centralUsers) {
@@ -73,7 +71,6 @@ final class UserIdRemapPlan {
 		}
 
 		UserIdRemapPlan plan = new UserIdRemapPlan();
-		List<Integer> needReservedId = new ArrayList<>();
 		Map<Integer, User> localById = new LinkedHashMap<>();
 		for (User local : localUsers) {
 			localById.put(local.id(), local);
@@ -87,51 +84,33 @@ final class UserIdRemapPlan {
 				else if (!sameRow)
 					plan.moves.put(local.id(), sameName.id());
 			} else if (!isSameRecord(local, centralById.get(local.id()))) {
-				if (isReservedFor(local.id(), vanID))
-					plan.notOnCentral.add(local.id());
-				else
-					needReservedId.add(local.id());
+				plan.addNotOnCentral(local, centralById.get(local.id()));
 			}
 		}
-		plan.findOccupiedIds(localById, needReservedId);
-		if (plan.conflicts.isEmpty())
-			plan.assignReservedIds(needReservedId, localById.keySet(), vanID);
+		plan.findOccupiedIds(localById);
 		return plan;
 	}
 
+	private void addNotOnCentral(User local, User ownerOnCentral) {
+		String name = isBlank(local.userName()) ? "User ID " + local.id() : local.userName().trim();
+		if (ownerOnCentral == null) {
+			notOnCentral.add(local.id());
+			warnings.add(name + " is not on central. Create this user on central with the same user name, employee ID,"
+					+ " role and villages, and run Download Masters again");
+		} else {
+			conflicts.add(name + " is not on central, and its user ID " + local.id() + " belongs to "
+					+ ownerOnCentral.userName() + " there. Create this user on central and run Download Masters again");
+		}
+	}
+
 	/** A user cannot take an ID that a user who stays is using. */
-	private void findOccupiedIds(Map<Integer, User> localById, List<Integer> needReservedId) {
+	private void findOccupiedIds(Map<Integer, User> localById) {
 		for (Map.Entry<Integer, Integer> move : moves.entrySet()) {
 			User owner = localById.get(move.getValue());
-			if (owner != null && !moves.containsKey(owner.id()) && !needReservedId.contains(owner.id()))
+			if (owner != null && !moves.containsKey(owner.id()))
 				conflicts.add(localById.get(move.getKey()).userName().trim() + ": the user ID " + move.getValue()
 						+ " it has on central is used by " + owner.userName() + " on this laptop");
 		}
-	}
-
-	private void assignReservedIds(List<Integer> userIds, Set<Integer> localIds, Integer vanID) {
-		if (userIds.isEmpty())
-			return;
-		if (vanID == null || vanID <= 0 || reservedStart(vanID) + RESERVED_PER_VAN > RESERVED_END)
-			throw new IllegalStateException("No reserved user IDs for van " + vanID);
-		int next = 1;
-		for (Integer id : userIds) {
-			while (next < RESERVED_PER_VAN && localIds.contains((int) reservedStart(vanID) + next))
-				next++;
-			if (next >= RESERVED_PER_VAN)
-				throw new IllegalStateException("The reserved user IDs of van " + vanID + " are used up");
-			int reserved = (int) reservedStart(vanID) + next++;
-			moves.put(id, reserved);
-			notOnCentral.add(reserved);
-		}
-	}
-
-	private static long reservedStart(int vanID) {
-		return RESERVED_START + (long) vanID * RESERVED_PER_VAN;
-	}
-
-	private static boolean isReservedFor(int id, Integer vanID) {
-		return vanID != null && id > reservedStart(vanID) && id < reservedStart(vanID) + RESERVED_PER_VAN;
 	}
 
 	/** A missing employee ID says nothing, so it is not a difference. */
@@ -173,7 +152,12 @@ final class UserIdRemapPlan {
 		return conflicts;
 	}
 
-	/** Final UserIDs of the rows central's data must not touch. */
+	/** Users that stay as they are, although central should have them, one text per user. */
+	List<String> getWarnings() {
+		return warnings;
+	}
+
+	/** UserIDs of the rows central's data must not touch. */
 	Set<Integer> getKept() {
 		return notOnCentral;
 	}

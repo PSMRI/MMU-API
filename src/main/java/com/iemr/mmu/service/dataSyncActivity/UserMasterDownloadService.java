@@ -26,8 +26,10 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -66,6 +68,10 @@ public class UserMasterDownloadService {
 	private static final String ROLE_MAP = "db_iemr.tmp_role_mapping_id_map";
 	/** Role mappings of the laptop that make room get IDs from here on, far above central's. */
 	private static final int LOCAL_ROLE_MAPPING_START = 100_000_000;
+	private static final String VILLAGES = "Villageid";
+	/** Where a user works, as far as it belongs to the villages. */
+	private static final Set<String> LOCATION_COLUMNS = Set.of("villageid", "villagename", "blockid", "blockname",
+			"districtid", "nikshaytuid", "nikshayfacilityid", "facilityid", "vanid");
 	private static final String USERS = "db_iemr.m_user";
 	private static final String STAGING = "db_iemr.tmp_m_user_central";
 	private static final String MAP = "db_iemr.tmp_user_id_map";
@@ -78,7 +84,7 @@ public class UserMasterDownloadService {
 	/** Fewer users than this share of the laptop's own means that central's list is not complete. */
 	private static final int MIN_PERCENT_OF_LOCAL_USERS = 90;
 
-	/** Between old and new ID a row holds this plus a number; above every real and reserved ID. */
+	/** Between old and new ID a row holds this plus a number; above every real ID. */
 	private static final int TEMP_ID_START = 2_000_000_000;
 
 	/**
@@ -130,6 +136,16 @@ public class UserMasterDownloadService {
 
 	@Autowired
 	private DataSource dataSource;
+
+	@Autowired
+	private RemappedUserSessions sessions;
+
+	/**
+	 * @param userIdsChanged at least one user of this laptop got another ID
+	 * @param warnings       users that are not on central, one text per user
+	 */
+	public record Result(boolean userIdsChanged, List<String> warnings) {
+	}
 
 	/** A column that stores a user ID, with what is needed to change it. */
 	private record UserIdColumn(String schema, String table, String column, List<String> key, boolean hasVanId,
@@ -183,11 +199,10 @@ public class UserMasterDownloadService {
 	 * @param columns     comma separated m_user columns, in the order of the values of a row
 	 * @param centralRows all users of central, not only the changed ones: a user missing here counts as not on
 	 *                    central
-	 * @return true when at least one user of this laptop got another ID
-	 * @throws UserMasterRejectedException when the list is not complete, or a user of this laptop may be another
-	 *                                     person than the central user with the same name. Nothing is changed then
+	 * @throws UserMasterRejectedException when the list is not complete or somebody has to solve a conflict first, see
+	 *                                     {@link UserIdRemapPlan}. Nothing is changed then
 	 */
-	public boolean saveCentralUsers(String columns, List<Object[]> centralRows, Integer vanID) throws Exception {
+	public Result saveCentralUsers(String columns, List<Object[]> centralRows, Integer vanID) throws Exception {
 		String columnList = SqlIdentifierValidator.validatedColumnList(columns == null ? null : columns.replace("`", ""));
 		List<String> columnNames = Arrays.asList(columnList.split(", "));
 		if (centralRows == null || centralRows.isEmpty())
@@ -207,10 +222,8 @@ public class UserMasterDownloadService {
 						+ (row.length > id && !isBlank(row[id]) ? " (user ID " + row[id] + ")" : ""));
 	}
 
-	/** Users with a reserved ID are not counted, central does not have them. */
 	private static void checkCount(JdbcTemplate jdbc, int centralUsers) {
-		Integer localUsers = jdbc.queryForObject("SELECT COUNT(*) FROM " + USERS + " WHERE UserID < "
-				+ UserIdRemapPlan.RESERVED_START, Integer.class);
+		Integer localUsers = jdbc.queryForObject("SELECT COUNT(*) FROM " + USERS, Integer.class);
 		if (localUsers != null && centralUsers * 100L < (long) localUsers * MIN_PERCENT_OF_LOCAL_USERS)
 			throw new UserMasterRejectedException("The user list of central is not complete: it has " + centralUsers
 					+ " users, this laptop has " + localUsers);
@@ -221,7 +234,7 @@ public class UserMasterDownloadService {
 			throw new UserMasterRejectedException(String.join("; ", plan.getConflicts()));
 	}
 
-	private boolean save(List<String> columns, List<Object[]> centralRows, Integer vanID) throws Exception {
+	private Result save(List<String> columns, List<Object[]> centralRows, Integer vanID) throws Exception {
 		// one connection for all: temporary tables and foreign_key_checks belong to the connection
 		try (Connection connection = dataSource.getConnection()) {
 			SingleConnectionDataSource single = new SingleConnectionDataSource(connection, true);
@@ -230,17 +243,17 @@ public class UserMasterDownloadService {
 			try {
 				checkCount(jdbc, centralRows.size());
 				transaction.executeWithoutResult(status -> fillStaging(jdbc, STAGING, USERS, columns, centralRows));
-				UserIdRemapPlan plan = readPlan(jdbc, columns, vanID, false);
+				UserIdRemapPlan plan = readPlan(jdbc, columns, false);
 				checkConflicts(plan);
 				if (plan.getMoves().isEmpty()) {
 					transaction.executeWithoutResult(status -> {
-						checkUnchanged(plan, readPlan(jdbc, columns, vanID, true));
+						checkUnchanged(plan, readPlan(jdbc, columns, true));
 						writeCentralUsers(jdbc, columns, plan);
 					});
-					return false;
+					return new Result(false, plan.getWarnings());
 				}
 				remapAndWrite(jdbc, transaction, columns, plan, vanID);
-				return true;
+				return new Result(true, plan.getWarnings());
 			} finally {
 				// the connection goes back to the pool
 				jdbc.execute("SET SESSION foreign_key_checks = 1");
@@ -251,28 +264,34 @@ public class UserMasterDownloadService {
 	}
 
 	/**
-	 * Call before central's role mappings are saved by their ID. A mapping made on the laptop can have the ID of
-	 * another user's mapping on central, which would replace it: the user would lose the role and the villages.
-	 * Such a row gets another ID and is not changed otherwise.
-	 * <p>
-	 * A row of another user that was created at the same time is central's own row, so central may replace it.
-	 *
-	 * @return number of rows that got another ID
+	 * Call before central's role mappings are saved by their ID. Afterwards saving them neither replaces a role that
+	 * was made on the laptop nor leaves a user with the same role twice:
+	 * <ol>
+	 * <li>A role of the laptop whose ID central uses for another user or role gets another ID. A row created at the
+	 * same time is central's own row, so central may replace it.</li>
+	 * <li>A role of the laptop that central has with another ID gets central's ID, so it stays one row. If central's
+	 * row is on the laptop already, the laptop's row is marked as deleted.</li>
+	 * <li>Where central has no villages, those of the laptop are put into centralRows.</li>
+	 * </ol>
 	 */
-	public int freeRoleMappingIds(String columns, List<Object[]> centralRows) throws Exception {
+	public void prepareRoleMappings(String columns, List<Object[]> centralRows) throws Exception {
 		if (centralRows == null || centralRows.isEmpty())
-			return 0;
+			return;
 		List<String> columnNames = Arrays.asList(SqlIdentifierValidator
 				.validatedColumnList(columns == null ? null : columns.replace("`", "")).split(", "));
-		if (!has(columnNames, "USRMappingID") || !has(columnNames, "UserID"))
-			throw new IllegalStateException("The role mappings are downloaded without USRMappingID or UserID");
+		for (String needed : List.of("USRMappingID", "UserID", "RoleID", "ProviderServiceMapID", "CreatedDate"))
+			if (!has(columnNames, needed))
+				throw new UserMasterRejectedException("The role mappings must be downloaded with " + needed);
 		try (Connection connection = dataSource.getConnection()) {
 			SingleConnectionDataSource single = new SingleConnectionDataSource(connection, true);
 			JdbcTemplate jdbc = new JdbcTemplate(single);
 			TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(single));
 			try {
-				Integer moved = transaction.execute(status -> moveClashingRoleMappings(jdbc, columnNames, centralRows));
-				return moved == null ? 0 : moved;
+				transaction.executeWithoutResult(status -> {
+					fillStaging(jdbc, ROLE_STAGING, ROLE_MAPPINGS, columnNames, centralRows);
+					moveClashingRoleMappings(jdbc);
+					joinRoleMappings(jdbc, columnNames, centralRows);
+				});
 			} finally {
 				// the connection goes back to the pool
 				jdbc.execute("SET SESSION foreign_key_checks = 1");
@@ -282,35 +301,132 @@ public class UserMasterDownloadService {
 		}
 	}
 
-	private int moveClashingRoleMappings(JdbcTemplate jdbc, List<String> columns, List<Object[]> centralRows) {
-		fillStaging(jdbc, ROLE_STAGING, ROLE_MAPPINGS, columns, centralRows);
-		boolean dated = has(columns, "CreatedDate");
+	private void moveClashingRoleMappings(JdbcTemplate jdbc) {
 		List<Integer> clashing = jdbc.queryForList("SELECT l.USRMappingID FROM " + ROLE_MAPPINGS + " l JOIN "
-				+ ROLE_STAGING + " c ON c.USRMappingID = l.USRMappingID WHERE NOT (l.UserID <=> c.UserID)"
-				+ (dated ? " AND NOT (l.CreatedDate <=> c.CreatedDate)" : "") + " ORDER BY l.USRMappingID FOR UPDATE",
-				Integer.class);
+				+ ROLE_STAGING + " c ON c.USRMappingID = l.USRMappingID WHERE NOT (l.UserID <=> c.UserID"
+				+ " AND l.RoleID <=> c.RoleID AND l.ProviderServiceMapID <=> c.ProviderServiceMapID)"
+				+ " AND NOT (l.CreatedDate <=> c.CreatedDate) ORDER BY l.USRMappingID FOR UPDATE", Integer.class);
 		if (clashing.isEmpty())
-			return 0;
-		if (!dated)
-			throw new UserMasterRejectedException("Role mappings of this laptop and central have the same ID ("
-					+ clashing.size() + "). The role mappings must be downloaded with CreatedDate to tell them apart");
+			return;
 		Integer highest = jdbc.queryForObject("SELECT GREATEST(" + LOCAL_ROLE_MAPPING_START
 				+ ", (SELECT MAX(USRMappingID) FROM " + ROLE_MAPPINGS + "), (SELECT MAX(USRMappingID) FROM "
 				+ ROLE_STAGING + "))", Integer.class);
-		List<Object[]> newIds = new ArrayList<>();
+		Map<Integer, Integer> newIds = new LinkedHashMap<>();
 		for (Integer id : clashing)
-			newIds.add(new Object[] { id, highest + newIds.size() + 1 });
+			newIds.put(id, highest + newIds.size() + 1);
+		changeRoleMappingIds(jdbc, newIds, true);
+		logger.info("Role mappings of this laptop that got another ID, because central uses theirs: {}", newIds);
+	}
+
+	/** A role mapping of the laptop or of central. */
+	private record RoleMapping(int id, String role, boolean deleted, Map<String, Object> values) {
+		static RoleMapping of(Map<String, Object> row) {
+			boolean complete = row.get("UserID") != null && row.get("RoleID") != null;
+			return new RoleMapping(((Number) row.get("USRMappingID")).intValue(),
+					complete ? row.get("UserID") + "|" + row.get("RoleID") + "|" + row.get("ProviderServiceMapID") : null,
+					((Number) row.get("IsDeleted")).intValue() != 0, row);
+		}
+
+		Set<String> villages() {
+			Object villages = values.get(VILLAGES);
+			return villages == null ? Set.of()
+					: Arrays.stream(villages.toString().split(",")).map(String::trim).filter(v -> !v.isEmpty())
+							.collect(Collectors.toSet());
+		}
+	}
+
+	private void joinRoleMappings(JdbcTemplate jdbc, List<String> columns, List<Object[]> centralRows) {
+		List<String> location = columns.stream().filter(c -> LOCATION_COLUMNS.contains(c.toLowerCase(Locale.ROOT)))
+				.toList();
+		String select = "SELECT USRMappingID, UserID, RoleID, ProviderServiceMapID, IFNULL(Deleted, 0) + 0 AS IsDeleted"
+				+ location.stream().map(c -> ", " + c).collect(Collectors.joining()) + " FROM ";
+		Map<Integer, RoleMapping> central = new LinkedHashMap<>();
+		for (Map<String, Object> row : jdbc.queryForList(select + ROLE_STAGING + " ORDER BY USRMappingID"))
+			central.put(RoleMapping.of(row).id(), RoleMapping.of(row));
+		Map<Integer, RoleMapping> local = new LinkedHashMap<>();
+		for (Map<String, Object> row : jdbc.queryForList(select + ROLE_MAPPINGS + " WHERE UserID IN (SELECT UserID FROM "
+				+ ROLE_STAGING + ") ORDER BY USRMappingID FOR UPDATE"))
+			local.put(RoleMapping.of(row).id(), RoleMapping.of(row));
+
+		Map<Integer, Integer> takeCentralsId = new LinkedHashMap<>();
+		Map<Integer, Integer> replaced = new LinkedHashMap<>();
+		// central's row to the row of the laptop with its villages
+		Map<Integer, RoleMapping> villagesFrom = new LinkedHashMap<>();
+		for (RoleMapping c : central.values())
+			// else central gave the row to another role, which has nothing to do with the villages it had here
+			if (local.containsKey(c.id()) && c.role() != null && c.role().equals(local.get(c.id()).role()))
+				villagesFrom.put(c.id(), local.get(c.id()));
+
+		// the row with the most villages first: it is the one that stays
+		List<RoleMapping> madeOnLaptop = local.values().stream()
+				.filter(l -> l.role() != null && !l.deleted() && !central.containsKey(l.id()))
+				.sorted(Comparator.comparingInt((RoleMapping l) -> -l.villages().size())).toList();
+		for (RoleMapping l : madeOnLaptop) {
+			List<RoleMapping> same = central.values().stream().filter(c -> !c.deleted() && l.role().equals(c.role()))
+					.toList();
+			if (same.isEmpty())
+				continue;
+			RoleMapping free = same.stream()
+					.filter(c -> !local.containsKey(c.id()) && !takeCentralsId.containsValue(c.id())).findFirst()
+					.orElse(null);
+			if (free != null) {
+				takeCentralsId.put(l.id(), free.id());
+				villagesFrom.put(free.id(), l);
+				continue;
+			}
+			RoleMapping c = same.get(0);
+			RoleMapping from = villagesFrom.get(c.id());
+			if (c.villages().isEmpty() && (from == null || from.villages().isEmpty()))
+				villagesFrom.put(c.id(), l);
+			else if (c.villages().isEmpty() && !from.villages().containsAll(l.villages()))
+				continue; // the laptop had this role twice, for different villages: none may be lost
+			replaced.put(l.id(), c.id());
+		}
+
+		if (!takeCentralsId.isEmpty())
+			changeRoleMappingIds(jdbc, takeCentralsId, true);
+		if (!replaced.isEmpty()) {
+			for (Map.Entry<Integer, Integer> row : replaced.entrySet())
+				changeRoleMappingIds(jdbc, Map.of(row.getKey(), row.getValue()), false);
+			jdbc.update("UPDATE " + ROLE_MAPPINGS + " SET Deleted = b'1' WHERE USRMappingID IN (" + ids(replaced.keySet())
+					+ ")");
+		}
+		if (!takeCentralsId.isEmpty() || !replaced.isEmpty())
+			logger.info("Role mappings that central has too: got central's ID {}, deleted for central's row {}",
+					takeCentralsId, replaced);
+		keepVillages(columns, location, centralRows, central, villagesFrom);
+	}
+
+	/** Central's row without villages would clear those of the laptop. */
+	private static void keepVillages(List<String> columns, List<String> location, List<Object[]> centralRows,
+			Map<Integer, RoleMapping> central, Map<Integer, RoleMapping> villagesFrom) {
+		if (!has(columns, VILLAGES))
+			return;
+		int idColumn = indexOf(columns, "USRMappingID");
+		for (Object[] row : centralRows) {
+			int id = Integer.parseInt(String.valueOf(row[idColumn]));
+			RoleMapping c = central.get(id);
+			RoleMapping from = villagesFrom.get(id);
+			if (from == null || c.deleted() || !c.villages().isEmpty() || from.villages().isEmpty())
+				continue;
+			for (String column : location)
+				if (isBlank(row[indexOf(columns, column)]))
+					row[indexOf(columns, column)] = from.values().get(column);
+		}
+	}
+
+	/** @param inRoleMappings false to change only the tables that refer to a role mapping */
+	private static void changeRoleMappingIds(JdbcTemplate jdbc, Map<Integer, Integer> newIds, boolean inRoleMappings) {
 		jdbc.execute("DROP TEMPORARY TABLE IF EXISTS " + ROLE_MAP);
 		jdbc.execute("CREATE TEMPORARY TABLE " + ROLE_MAP + " (OldID INT PRIMARY KEY, NewID INT NOT NULL UNIQUE)");
-		jdbc.batchUpdate("INSERT INTO " + ROLE_MAP + " (OldID, NewID) VALUES (?, ?)", newIds);
+		jdbc.batchUpdate("INSERT INTO " + ROLE_MAP + " (OldID, NewID) VALUES (?, ?)",
+				newIds.entrySet().stream().map(e -> new Object[] { e.getKey(), e.getValue() }).toList());
 		jdbc.execute("SET SESSION foreign_key_checks = 0");
 		for (String table : tablesWithRoleMappingId(jdbc))
-			jdbc.update("UPDATE " + table + " t JOIN " + ROLE_MAP
-					+ " m ON t.USRMappingID = m.OldID SET t.USRMappingID = m.NewID");
+			if (inRoleMappings || !table.toLowerCase(Locale.ROOT).contains("`" + ROLE_MAPPING_TABLE + "`"))
+				jdbc.update("UPDATE " + table + " t JOIN " + ROLE_MAP
+						+ " m ON t.USRMappingID = m.OldID SET t.USRMappingID = m.NewID");
 		jdbc.execute("SET SESSION foreign_key_checks = 1");
-		logger.info("Role mappings of this laptop that got another ID, because central uses theirs: {}",
-				newIds.stream().map(ids -> ids[0] + " to " + ids[1]).collect(Collectors.joining(", ")));
-		return clashing.size();
 	}
 
 	/** m_userservicerolemapping itself and the tables that refer to it, some without a foreign key. */
@@ -331,11 +447,16 @@ public class UserMasterDownloadService {
 		// MySQL commits when it creates a table, so these are made before the transaction
 		createLogTables(jdbc);
 		List<UserIdColumn> userIdColumns = findUserIdColumns(jdbc);
+		List<String> userNames = userNames(jdbc, plan.getMoves().keySet());
+		Set<Integer> userIds = new LinkedHashSet<>(plan.getMoves().keySet());
+		userIds.addAll(plan.getMoves().values());
 		boolean done = false;
 		jdbc.execute("CREATE TABLE " + backup + " AS SELECT * FROM " + USERS);
 		try {
+			// logged out before, so that nothing is sent with the old ID anymore, and after, for a login in between
+			sessions.end(userNames, userIds);
 			transaction.executeWithoutResult(status -> {
-				checkUnchanged(plan, readPlan(jdbc, columns, vanID, true));
+				checkUnchanged(plan, readPlan(jdbc, columns, true));
 				fillMap(jdbc, plan.getMoves());
 				jdbc.update("INSERT INTO " + REMAP_LOG + " (RunID, VanID, UserName, OldUserID, NewUserID)"
 						+ " SELECT ?, ?, u.UserName, m.OldID, m.NewID FROM " + MAP + " m JOIN " + USERS
@@ -354,8 +475,14 @@ public class UserMasterDownloadService {
 				// rolled back: m_user is as it was, the copy is not needed
 				jdbc.execute("DROP TABLE IF EXISTS " + backup);
 		}
+		sessions.end(userNames, userIds);
 		logger.info("User master: {} user(s) got a new UserID, old and new IDs in {} (RunID {}), users before it in {}",
 				plan.getMoves().size(), REMAP_LOG, runId, backup);
+	}
+
+	private List<String> userNames(JdbcTemplate jdbc, Set<Integer> userIds) {
+		return jdbc.queryForList("SELECT UserName FROM " + USERS + " WHERE UserName IS NOT NULL AND UserID IN ("
+				+ ids(userIds) + ")", String.class);
 	}
 
 	private static void fillStaging(JdbcTemplate jdbc, String staging, String table, List<String> columns,
@@ -366,11 +493,11 @@ public class UserMasterDownloadService {
 				+ columns.stream().map(c -> "?").collect(Collectors.joining(", ")) + ")", centralRows);
 	}
 
-	private UserIdRemapPlan readPlan(JdbcTemplate jdbc, List<String> columns, Integer vanID, boolean lockUsers) {
+	private UserIdRemapPlan readPlan(JdbcTemplate jdbc, List<String> columns, boolean lockUsers) {
 		// not sent by central: the staging table has the current time there, which says nothing about the user
 		String created = has(columns, "CreatedDate") ? "CAST(CreatedDate AS CHAR)" : "NULL";
 		return UserIdRemapPlan.build(readUsers(jdbc, USERS, created, lockUsers),
-				readUsers(jdbc, STAGING, created, false), vanID);
+				readUsers(jdbc, STAGING, created, false));
 	}
 
 	private List<UserIdRemapPlan.User> readUsers(JdbcTemplate jdbc, String table, String created,
