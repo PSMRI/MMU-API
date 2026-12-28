@@ -83,6 +83,7 @@ public class UserMasterDownloadService {
 
 	/** Fewer users than this share of the laptop's own means that central's list is not complete. */
 	private static final int MIN_PERCENT_OF_LOCAL_USERS = 90;
+	private static final int RESERVED_START = 100_000_000;
 
 	/** Between old and new ID a row holds this plus a number; above every real ID. */
 	private static final int TEMP_ID_START = 2_000_000_000;
@@ -222,8 +223,10 @@ public class UserMasterDownloadService {
 						+ (row.length > id && !isBlank(row[id]) ? " (user ID " + row[id] + ")" : ""));
 	}
 
+	/** Users with a reserved ID are not counted: an earlier version gave those to users central does not have. */
 	private static void checkCount(JdbcTemplate jdbc, int centralUsers) {
-		Integer localUsers = jdbc.queryForObject("SELECT COUNT(*) FROM " + USERS, Integer.class);
+		Integer localUsers = jdbc.queryForObject("SELECT COUNT(*) FROM " + USERS + " WHERE UserID < "
+				+ RESERVED_START, Integer.class);
 		if (localUsers != null && centralUsers * 100L < (long) localUsers * MIN_PERCENT_OF_LOCAL_USERS)
 			throw new UserMasterRejectedException("The user list of central is not complete: it has " + centralUsers
 					+ " users, this laptop has " + localUsers);
@@ -252,8 +255,7 @@ public class UserMasterDownloadService {
 					});
 					return new Result(false, plan.getWarnings());
 				}
-				remapAndWrite(jdbc, transaction, columns, plan, vanID);
-				return new Result(true, plan.getWarnings());
+				return new Result(true, remapAndWrite(jdbc, transaction, columns, plan, vanID));
 			} finally {
 				// the connection goes back to the pool
 				jdbc.execute("SET SESSION foreign_key_checks = 1");
@@ -264,8 +266,8 @@ public class UserMasterDownloadService {
 	}
 
 	/**
-	 * Call before central's role mappings are saved by their ID. Afterwards saving them neither replaces a role that
-	 * was made on the laptop nor leaves a user with the same role twice:
+	 * Saves central's role mappings by their ID, without replacing a role that was made on the laptop and without
+	 * leaving a user with the same role twice:
 	 * <ol>
 	 * <li>A role of the laptop whose ID central uses for another user or role gets another ID. A row created at the
 	 * same time is central's own row, so central may replace it.</li>
@@ -273,10 +275,13 @@ public class UserMasterDownloadService {
 	 * row is on the laptop already, the laptop's row is marked as deleted.</li>
 	 * <li>Where central has no villages, those of the laptop are put into centralRows.</li>
 	 * </ol>
+	 * All of it is one transaction with the saving: otherwise a failed save would lose villages.
+	 *
+	 * @param saveQuery inserts or updates one row, with the columns as parameters
 	 */
-	public void prepareRoleMappings(String columns, List<Object[]> centralRows) throws Exception {
+	public int[] saveRoleMappings(String columns, List<Object[]> centralRows, String saveQuery) throws Exception {
 		if (centralRows == null || centralRows.isEmpty())
-			return;
+			return new int[0];
 		List<String> columnNames = Arrays.asList(SqlIdentifierValidator
 				.validatedColumnList(columns == null ? null : columns.replace("`", "")).split(", "));
 		for (String needed : List.of("USRMappingID", "UserID", "RoleID", "ProviderServiceMapID", "CreatedDate"))
@@ -287,10 +292,11 @@ public class UserMasterDownloadService {
 			JdbcTemplate jdbc = new JdbcTemplate(single);
 			TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(single));
 			try {
-				transaction.executeWithoutResult(status -> {
+				return transaction.execute(status -> {
 					fillStaging(jdbc, ROLE_STAGING, ROLE_MAPPINGS, columnNames, centralRows);
 					moveClashingRoleMappings(jdbc);
 					joinRoleMappings(jdbc, columnNames, centralRows);
+					return jdbc.batchUpdate(saveQuery, centralRows);
 				});
 			} finally {
 				// the connection goes back to the pool
@@ -347,6 +353,9 @@ public class UserMasterDownloadService {
 		for (Map<String, Object> row : jdbc.queryForList(select + ROLE_MAPPINGS + " WHERE UserID IN (SELECT UserID FROM "
 				+ ROLE_STAGING + ") ORDER BY USRMappingID FOR UPDATE"))
 			local.put(RoleMapping.of(row).id(), RoleMapping.of(row));
+		// also those of users who are not in central's list
+		Set<Integer> usedIds = new HashSet<>(jdbc.queryForList("SELECT l.USRMappingID FROM " + ROLE_MAPPINGS + " l JOIN "
+				+ ROLE_STAGING + " c ON c.USRMappingID = l.USRMappingID FOR UPDATE", Integer.class));
 
 		Map<Integer, Integer> takeCentralsId = new LinkedHashMap<>();
 		Map<Integer, Integer> replaced = new LinkedHashMap<>();
@@ -367,7 +376,7 @@ public class UserMasterDownloadService {
 			if (same.isEmpty())
 				continue;
 			RoleMapping free = same.stream()
-					.filter(c -> !local.containsKey(c.id()) && !takeCentralsId.containsValue(c.id())).findFirst()
+					.filter(c -> !usedIds.contains(c.id()) && !takeCentralsId.containsValue(c.id())).findFirst()
 					.orElse(null);
 			if (free != null) {
 				takeCentralsId.put(l.id(), free.id());
@@ -440,7 +449,8 @@ public class UserMasterDownloadService {
 						+ SqlIdentifierValidator.validatedTableName(rs.getString(2)) + "`");
 	}
 
-	private void remapAndWrite(JdbcTemplate jdbc, TransactionTemplate transaction, List<String> columns,
+	/** @return the warnings */
+	private List<String> remapAndWrite(JdbcTemplate jdbc, TransactionTemplate transaction, List<String> columns,
 			UserIdRemapPlan plan, Integer vanID) {
 		String runId = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS"));
 		String backup = "db_iemr.m_user_backup_" + runId;
@@ -454,7 +464,7 @@ public class UserMasterDownloadService {
 		jdbc.execute("CREATE TABLE " + backup + " AS SELECT * FROM " + USERS);
 		try {
 			// logged out before, so that nothing is sent with the old ID anymore, and after, for a login in between
-			sessions.end(userNames, userIds);
+			endSessionsBefore(userNames, userIds);
 			transaction.executeWithoutResult(status -> {
 				checkUnchanged(plan, readPlan(jdbc, columns, true));
 				fillMap(jdbc, plan.getMoves());
@@ -475,9 +485,27 @@ public class UserMasterDownloadService {
 				// rolled back: m_user is as it was, the copy is not needed
 				jdbc.execute("DROP TABLE IF EXISTS " + backup);
 		}
-		sessions.end(userNames, userIds);
 		logger.info("User master: {} user(s) got a new UserID, old and new IDs in {} (RunID {}), users before it in {}",
 				plan.getMoves().size(), REMAP_LOG, runId, backup);
+		List<String> warnings = new ArrayList<>(plan.getWarnings());
+		try {
+			sessions.end(userNames, userIds);
+		} catch (RuntimeException e) {
+			logger.error("Logins made during the change of user IDs were not ended", e);
+			warnings.add("Log these users out, their user ID was changed: " + String.join(", ", userNames));
+		}
+		return warnings;
+	}
+
+	/** Without it an old token could be used as the next owner of the ID, so no ID is changed then. */
+	private void endSessionsBefore(List<String> userNames, Set<Integer> userIds) {
+		try {
+			sessions.end(userNames, userIds);
+		} catch (RuntimeException e) {
+			logger.error("The logins of users whose ID changes were not ended", e);
+			throw new UserMasterRejectedException("Users whose ID must change could not be logged out, so no user was"
+					+ " changed. Check that Redis is running and run Download Masters again");
+		}
 	}
 
 	private List<String> userNames(JdbcTemplate jdbc, Set<Integer> userIds) {

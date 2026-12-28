@@ -28,8 +28,6 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.Cursor;
@@ -45,27 +43,21 @@ import org.springframework.stereotype.Component;
 @Component
 class RemappedUserSessions {
 
-	private final Logger logger = LoggerFactory.getLogger(this.getClass().getSimpleName());
-
 	private static final long FALLBACK_DENY_MS = TimeUnit.DAYS.toMillis(1);
 
 	@Autowired
 	private RedisConnectionFactory connectionFactory;
 
-	/** Never throws: with Redis down nobody is logged in, and the user IDs must not depend on it. */
+	/** @throws RuntimeException when Redis cannot be reached: the old tokens may be accepted again later */
 	void end(Collection<String> userNames, Collection<Integer> userIds) {
-		try {
-			StringRedisTemplate redis = new StringRedisTemplate(connectionFactory);
-			for (String userName : userNames)
-				if (userName != null)
-					endLogin(redis, userName.trim().toLowerCase(Locale.ROOT));
-			deleteRefreshTokens(redis, userIds);
-			for (Integer id : userIds)
-				// the roles have no expiry: the next owner of the ID would keep the roles of this user
-				redis.delete(List.of("user_" + id, "roles:" + id));
-		} catch (Exception e) {
-			logger.warn("Logins of users with a changed ID were not ended: {}", e.getMessage());
-		}
+		StringRedisTemplate redis = new StringRedisTemplate(connectionFactory);
+		for (String userName : userNames)
+			if (userName != null)
+				endLogin(redis, userName.trim().toLowerCase(Locale.ROOT));
+		deleteRefreshTokens(redis, userIds);
+		for (Integer id : userIds)
+			// the roles have no expiry: the next owner of the ID would keep the roles of this user
+			redis.delete(List.of("user_" + id, "roles:" + id));
 	}
 
 	private void endLogin(StringRedisTemplate redis, String userName) {

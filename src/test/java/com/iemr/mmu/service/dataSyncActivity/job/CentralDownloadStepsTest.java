@@ -62,6 +62,10 @@ class CentralDownloadStepsTest {
 		repo = mock(DataSyncRepository.class);
 		when(repo.getVanProviderServiceMapID(403)).thenReturn(1726);
 
+		// static, so another test class can leave them behind; with other values the masters step would wait
+		for (String counter : List.of("totalCounter", "progressCounter", "failedCounter"))
+			ReflectionTestUtils.setField(DownloadDataFromServerImpl.class, counter, 0);
+
 		steps = new CentralDownloadSteps();
 		ReflectionTestUtils.setField(steps, "nikshaySyncStatusService", nikshay);
 		ReflectionTestUtils.setField(steps, "inventoryDownload", inventory);
@@ -178,8 +182,10 @@ class CentralDownloadStepsTest {
 		try {
 			ReflectionTestUtils.setField(download, "failedMasters", new StringBuilder("m_User | "));
 			reasons.put("m_User", "a: employee ID is E1 on this laptop, E2 on central");
-			assertEquals("a: employee ID is E1 on this laptop, E2 on central. Not downloaded: m_User | ",
+			warnings.add("c is not on central");
+			assertEquals("a: employee ID is E1 on this laptop, E2 on central. Not downloaded: m_User | . c is not on central",
 					run(SyncRun.Scope.MASTERS).getFirstReason());
+			warnings.clear();
 
 			ReflectionTestUtils.setField(download, "failedMasters", new StringBuilder());
 			reasons.clear();

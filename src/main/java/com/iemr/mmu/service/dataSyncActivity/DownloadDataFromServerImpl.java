@@ -116,10 +116,12 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		}
 
 		/**
+		 * Synchronized: two starts at the same time would both pass the check and share their counters and reasons.
+		 *
 		 * @param onlyTables master tables to download (case-insensitive), or null for all of m_downloadmastertable
 		 */
-		public String downloadMasterDataFromServer(String ServerAuthorization, String jwtToken, Integer vanID, Integer psmID,
-				Set<String> onlyTables) throws Exception {
+		public synchronized String downloadMasterDataFromServer(String ServerAuthorization, String jwtToken, Integer vanID,
+				Integer psmID, Set<String> onlyTables) throws Exception {
 
 			if (totalCounter != progressCounter) {
 				return "inProgress";
@@ -322,10 +324,11 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		String query = getQueryToInsertUpdateMasterInLocalDB(syncDownloadMaster);
 
 		if (masterDataList != null && query != null) {
-			if (stopTBLaptop && UserMasterDownloadService.ROLE_MAPPING_TABLE
-					.equalsIgnoreCase(syncDownloadMaster.getTableName()))
-				userMasterDownloadService.prepareRoleMappings(syncDownloadMaster.getVanColumnName(), masterDataList);
-			int[] i = dataSyncRepository.updateLatestMasterInLocal(query, masterDataList);
+			boolean roleMappings = stopTBLaptop && UserMasterDownloadService.ROLE_MAPPING_TABLE
+					.equalsIgnoreCase(syncDownloadMaster.getTableName());
+			int[] i = roleMappings
+					? userMasterDownloadService.saveRoleMappings(syncDownloadMaster.getVanColumnName(), masterDataList, query)
+					: dataSyncRepository.updateLatestMasterInLocal(query, masterDataList);
 			if (i.length == masterDataList.size()) {
 				int j = syncDownloadMasterRepo.updateTableSyncDownloadMasterForLastDownloadDate(
 						syncDownloadMaster.getDownloadMasterTableID());
@@ -423,11 +426,14 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		return new int[] { totalCounter, progressCounter, failedCounter };
 	}
 
-	/** What somebody has to do after the download: why masters were rejected, then the warnings. Empty when nothing. */
-	public static String getReasonsAndWarnings() {
-		List<String> texts = new ArrayList<>(failedReasons.values());
-		texts.addAll(warnings);
-		return String.join("; ", texts);
+	/** Why masters were rejected; empty when none was. */
+	public static String getRejectionReasons() {
+		return String.join("; ", failedReasons.values());
+	}
+
+	/** What somebody has to do although the download went on; empty when nothing. */
+	public static String getWarningsText() {
+		return String.join("; ", warnings);
 	}
 
 	public static String getFailedMasterNames() {

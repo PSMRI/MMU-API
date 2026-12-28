@@ -208,9 +208,10 @@ public class CentralDownloadSteps {
 			ctx.report(item, counts[0], Math.max(0, counts[1] - counts[2]), Math.min(counts[2], counts[1]));
 		});
 		String failed = DownloadDataFromServerImpl.getFailedMasterNames();
-		// first, because a long reason is cut off at its end
-		String reasons = DownloadDataFromServerImpl.getReasonsAndWarnings();
-		item.setReasonIfFirst(Stream.of(reasons, failed.isBlank() ? "" : "Not downloaded: " + failed)
+		// the most important first, because a long text is cut off at its end
+		item.setReasonIfFirst(Stream
+				.of(DownloadDataFromServerImpl.getRejectionReasons(),
+						failed.isBlank() ? "" : "Not downloaded: " + failed, DownloadDataFromServerImpl.getWarningsText())
 				.filter(text -> !text.isBlank()).collect(Collectors.joining(". ")));
 	}
 
