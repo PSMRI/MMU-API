@@ -197,7 +197,7 @@ public class SyncJobService {
 		}
 	}
 
-	// how long the answer to "is this server a van" is kept; a master download can name the van at any time
+	// how long the answer to "is this server a van" is kept; the van row can be added while the server runs
 	static final long VAN_CHECK_KEEP_MS = 300_000;
 	private volatile Boolean van;
 	private volatile long vanCheckedAt;
