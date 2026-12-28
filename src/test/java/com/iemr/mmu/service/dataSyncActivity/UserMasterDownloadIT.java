@@ -392,9 +392,12 @@ class UserMasterDownloadIT {
 		});
 	}
 
+	/** In the order in which the rows were added. */
 	private List<String> values(String tableAndColumn) {
 		String[] c = tableAndColumn.split("\\.");
-		return jdbc.queryForList("SELECT " + c[1] + " FROM " + c[0] + " ORDER BY 1", String.class);
+		String key = jdbc.queryForObject("SELECT COLUMN_NAME AS k FROM information_schema.COLUMNS WHERE TABLE_SCHEMA ="
+				+ " 'db_iemr' AND TABLE_NAME = ? AND EXTRA LIKE '%auto_increment%'", String.class, c[0]);
+		return jdbc.queryForList("SELECT " + c[1] + " FROM " + c[0] + " ORDER BY " + key, String.class);
 	}
 
 	/** 7 and 8 swap, so a wrong order of the updates would mix them up. Everything that is not exactly an ID stays. */
@@ -410,15 +413,13 @@ class UserMasterDownloadIT {
 
 			assertTrue(service.saveCentralUsers(COLUMNS, central, VAN).userIdsChanged());
 
-			assertEquals(java.util.stream.Stream.of("8", "7", "gj-474", "7a", "07", "77", "SYSTEM").sorted().toList(),
-					values(column).stream().sorted().toList(), column);
+			assertEquals(List.of("8", "7", "gj-474", "7a", "07", "77", "SYSTEM"), values(column), column);
 			String[] c = column.split("\\.");
 			assertEquals(1, number("SELECT COUNT(*) FROM t_user_id_remap_row WHERE TableName = ? AND ColumnName = ?"
 					+ " AND OldUserID = 7 AND NewUserID = 8", c[0], c[1]), column);
 		}
 	}
 
-	/** Old and new value of the same row, which the sorted lists above do not show. */
 	@Test
 	void theCreatorOfAScreeningFollowsItsUserAndOnlyChangedRowsGoUpAgain() throws Exception {
 		localUser(7, "gj-474", "E474", null);
@@ -681,10 +682,14 @@ class UserMasterDownloadIT {
 	void roleMappingsWithoutANeededColumnAreRejected() {
 		role(70, 8, 225, "1", LAPTOP);
 
-		Exception e = assertThrows(UserMasterRejectedException.class, () -> service.saveRoleMappings(
-				"USRMappingID,UserID,RoleID,ProviderServiceMapID,CreatedBy", List.<Object[]>of(new Object[] { "70", 9, 1, 1, "c" }), "unused"));
-
-		assertEquals("The role mappings must be downloaded with CreatedDate", e.getMessage());
+		String columns = "USRMappingID,UserID,RoleID,ProviderServiceMapID,CreatedDate,Villageid";
+		for (String missing : columns.split(",")) {
+			String others = java.util.Arrays.stream(columns.split(",")).filter(c -> !c.equals(missing))
+					.collect(java.util.stream.Collectors.joining(","));
+			Exception e = assertThrows(UserMasterRejectedException.class,
+					() -> service.saveRoleMappings(others, List.<Object[]>of(new Object[5]), "unused"));
+			assertEquals("The role mappings must be downloaded with " + missing, e.getMessage());
+		}
 		assertEquals(List.of("70:8:225:1"), roles());
 	}
 

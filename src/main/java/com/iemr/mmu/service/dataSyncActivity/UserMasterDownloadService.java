@@ -284,7 +284,8 @@ public class UserMasterDownloadService {
 			return new int[0];
 		List<String> columnNames = Arrays.asList(SqlIdentifierValidator
 				.validatedColumnList(columns == null ? null : columns.replace("`", "")).split(", "));
-		for (String needed : List.of("USRMappingID", "UserID", "RoleID", "ProviderServiceMapID", "CreatedDate"))
+		// without the villages, joining two rows would lose those of the row that is marked as deleted
+		for (String needed : List.of("USRMappingID", "UserID", "RoleID", "ProviderServiceMapID", "CreatedDate", VILLAGES))
 			if (!has(columnNames, needed))
 				throw new UserMasterRejectedException("The role mappings must be downloaded with " + needed);
 		try (Connection connection = dataSource.getConnection()) {
@@ -409,8 +410,6 @@ public class UserMasterDownloadService {
 	/** Central's row without villages would clear those of the laptop. */
 	private static void keepVillages(List<String> columns, List<String> location, List<Object[]> centralRows,
 			Map<Integer, RoleMapping> central, Map<Integer, RoleMapping> villagesFrom) {
-		if (!has(columns, VILLAGES))
-			return;
 		int idColumn = indexOf(columns, "USRMappingID");
 		for (Object[] row : centralRows) {
 			int id = Integer.parseInt(String.valueOf(row[idColumn]));
