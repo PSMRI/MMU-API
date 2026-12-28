@@ -134,6 +134,14 @@ public class UserMasterDownloadService {
 	/** A column that stores a user ID, with what is needed to change it. */
 	private record UserIdColumn(String schema, String table, String column, List<String> key, boolean hasVanId,
 			boolean uploaded, boolean text) {
+		/** These names become part of a statement, so only plain identifiers are accepted. */
+		UserIdColumn {
+			schema = SqlIdentifierValidator.validatedSchemaName(schema);
+			table = SqlIdentifierValidator.validatedTableName(table);
+			column = SqlIdentifierValidator.validatedColumnName(column);
+			key = key.stream().map(SqlIdentifierValidator::validatedColumnName).toList();
+		}
+
 		String qualifiedTable() {
 			return "`" + schema + "`.`" + table + "`";
 		}
@@ -304,11 +312,13 @@ public class UserMasterDownloadService {
 
 	/** m_userservicerolemapping itself and the tables that refer to it, some without a foreign key. */
 	private static List<String> tablesWithRoleMappingId(JdbcTemplate jdbc) {
-		return jdbc.queryForList("SELECT CONCAT('`', c.TABLE_SCHEMA, '`.`', c.TABLE_NAME, '`') FROM"
+		return jdbc.query("SELECT c.TABLE_SCHEMA, c.TABLE_NAME FROM"
 				+ " information_schema.COLUMNS c JOIN information_schema.TABLES b ON b.TABLE_SCHEMA = c.TABLE_SCHEMA"
 				+ " AND b.TABLE_NAME = c.TABLE_NAME WHERE c.TABLE_SCHEMA IN ('db_iemr', 'db_identity')"
 				+ " AND b.TABLE_TYPE = 'BASE TABLE' AND LOWER(c.COLUMN_NAME) = 'usrmappingid'"
-				+ " AND LOWER(c.TABLE_NAME) NOT LIKE '%bkp%' AND LOWER(c.TABLE_NAME) NOT LIKE '%backup%'", String.class);
+				+ " AND LOWER(c.TABLE_NAME) NOT LIKE '%bkp%' AND LOWER(c.TABLE_NAME) NOT LIKE '%backup%'",
+				(rs, n) -> "`" + SqlIdentifierValidator.validatedSchemaName(rs.getString(1)) + "`.`"
+						+ SqlIdentifierValidator.validatedTableName(rs.getString(2)) + "`");
 	}
 
 	private void remapAndWrite(JdbcTemplate jdbc, TransactionTemplate transaction, List<String> columns,
@@ -399,17 +409,21 @@ public class UserMasterDownloadService {
 	 */
 	private void moveUserIds(JdbcTemplate jdbc, UserIdColumn c, String runId, Integer vanID) {
 		String column = "t.`" + c.column() + "`";
-		String ownRows = c.hasVanId() ? " WHERE (t.VanID IS NULL OR t.VanID IN (0, " + vanID + "))" : "";
+		String ownRows = c.hasVanId() ? " WHERE (t.VanID IS NULL OR t.VanID IN (0, ?))" : "";
+		Object[] van = c.hasVanId() ? new Object[] { vanID } : new Object[0];
+		List<Object> logValues = new ArrayList<>(List.of(runId, c.schema(), c.table(), c.column()));
+		if (c.hasVanId())
+			logValues.add(vanID);
 		String rowKey = c.key().isEmpty() ? "NULL"
 				: "CONCAT_WS(',', " + c.key().stream().map(k -> "t.`" + k + "`").collect(Collectors.joining(", ")) + ")";
 		int rows = jdbc.update("INSERT INTO " + REMAP_ROW_LOG
 				+ " (RunID, SchemaName, TableName, ColumnName, RowKey, OldUserID, NewUserID) SELECT ?, ?, ?, ?, " + rowKey
 				+ ", m.OldID, m.NewID FROM " + c.qualifiedTable() + " t JOIN " + MAP + " m ON " + c.holds("OldID")
-				+ ownRows, runId, c.schema(), c.table(), c.column());
+				+ ownRows, logValues.toArray());
 		if (rows == 0)
 			return;
 		jdbc.update("UPDATE " + c.qualifiedTable() + " t JOIN " + MAP + " m ON " + c.holds("OldID") + " SET " + column
-				+ " = " + c.valueOf("TempID") + ownRows);
+				+ " = " + c.valueOf("TempID") + ownRows, van);
 		jdbc.update("UPDATE " + c.qualifiedTable() + " t JOIN " + MAP + " m ON " + c.holds("TempID") + " SET " + column
 				+ " = " + c.valueOf("NewID") + (c.uploaded() ? ", t.Processed = 'N'" : ""));
 	}
