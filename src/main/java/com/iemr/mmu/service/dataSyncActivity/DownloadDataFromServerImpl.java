@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -75,6 +76,10 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		private TempVanRepo tempVanRepo;
 		@Autowired
 		private CookieUtil cookieUtil;
+		@Autowired
+		private UserMasterDownloadService userMasterDownloadService;
+		// set when the running download gave users of this laptop another ID (STOP-966)
+		private volatile boolean userIdsChanged;
 
 		// ben gen URL
 		@Value("${benGenUrlCentral}")
@@ -87,6 +92,8 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 		private static int progressCounter = 0;
 		private static int totalCounter = 0;
 		private static StringBuilder failedMasters;
+		// master table to the reason somebody has to look at (STOP-966)
+		private static final Map<String, String> failedReasons = new ConcurrentHashMap<>();
 
 
 	//	private static int successCounter;
@@ -123,10 +130,15 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 						|| !onlyTables.contains(t.getTableName().toLowerCase()));
 			}
 
+			if (stopTBLaptop && downloadMasterList != null)
+				usersBeforeTheirMappings(downloadMasterList);
+			userIdsChanged = false;
+
 			totalCounter = downloadMasterList.size();
 			progressCounter = 0;
 
 			failedMasters = new StringBuilder();
+			failedReasons.clear();
 	//		successCounter = 0;
 			failedCounter = 0;
 
@@ -134,16 +146,28 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 			threadPool.submit(new Callable<String>() {
 				@Override
 				public String call() {
+					boolean usersFailed = false;
 
 					if (downloadMasterList != null && downloadMasterList.size() > 0) {
 						for (SyncDownloadMaster table : downloadMasterList) {
 		try {
 			table.setVanID(vanID);
 			table.setProviderServiceMapID(psmID);
+							boolean storesUserId = UserMasterDownloadService.storesUserId(table.getTableName(),
+									table.getVanColumnName());
+							// a role or camp of a central user must not land on the local user who still has that ID
+							if (usersFailed && storesUserId)
+								throw new IllegalStateException("the user master was not downloaded");
+							if (userIdsChanged && storesUserId)
+								table.setLastDownloadDate(null);
+							if (stopTBLaptop && isUserMaster(table))
+								usersFailed = true; // until it is saved
 
 							int i = downloadDataFromServer(table, ServerAuthorization, jwtToken);
 							if (i > 0) {
 								// successCounter++;
+								if (isUserMaster(table))
+									usersFailed = false;
 							} else {
 								failedCounter++;
 								failedMasters.append(table.getTableName() + " | ");
@@ -151,6 +175,8 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 										"Download failed for " + table.getSchemaName() + "." + table.getTableName());
 							}
 						} catch (Exception e) {
+							if (e instanceof UserMasterRejectedException)
+								failedReasons.put(table.getTableName(), e.getMessage());
 							failedCounter++;
 							failedMasters.append(table.getTableName() + " | ");
 							logger.error("Download failed for " + table.getSchemaName() + "." + table.getTableName()
@@ -241,17 +267,57 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 	static void fullDownloadForLineAndVanMasters(SyncDownloadMaster table) {
 		if ("P".equalsIgnoreCase(table.getMasterType()) || "V".equalsIgnoreCase(table.getMasterType()))
 			table.setLastDownloadDate(null);
+		// STOP-966: all users are needed to tell which users of this laptop central does not have
+		if (isUserMaster(table))
+			table.setLastDownloadDate(null);
+	}
+
+	private static boolean isUserMaster(SyncDownloadMaster table) {
+		return UserMasterDownloadService.USER_TABLE.equalsIgnoreCase(table.getTableName());
+	}
+
+	/** Moves the tables that store a user ID behind m_user, so they are saved when the user IDs are right. */
+	static void usersBeforeTheirMappings(List<SyncDownloadMaster> tables) {
+		int users = -1;
+		for (int n = 0; n < tables.size(); n++)
+			if (isUserMaster(tables.get(n)))
+				users = n;
+		if (users < 0)
+			return;
+		List<SyncDownloadMaster> before = new ArrayList<>();
+		List<SyncDownloadMaster> after = new ArrayList<>();
+		for (SyncDownloadMaster table : tables.subList(0, users))
+			(UserMasterDownloadService.storesUserId(table.getTableName(), table.getVanColumnName()) ? after : before)
+					.add(table);
+		before.add(tables.get(users));
+		before.addAll(after);
+		before.addAll(tables.subList(users + 1, tables.size()));
+		tables.clear();
+		tables.addAll(before);
 	}
 
 	private int updateMastersWithLatestData(MasterDownloadDataDigester masterDownloadDataDigester,
-			SyncDownloadMaster syncDownloadMaster) {
+			SyncDownloadMaster syncDownloadMaster) throws Exception {
 		int successFlag = 0;
 		// get master data in required format
 		List<Object[]> masterDataList = getMasterDataInFormatToInsertToDB(masterDownloadDataDigester);
+		if (stopTBLaptop && isUserMaster(syncDownloadMaster)) {
+			// the other types send only the users of a van or service line
+			if (!"A".equalsIgnoreCase(syncDownloadMaster.getMasterType()))
+				throw new UserMasterRejectedException(
+						"The user list of central is not complete: the user master must have MasterType A");
+			userIdsChanged = userMasterDownloadService.saveCentralUsers(syncDownloadMaster.getVanColumnName(),
+					masterDataList, syncDownloadMaster.getVanID());
+			return syncDownloadMasterRepo.updateTableSyncDownloadMasterForLastDownloadDate(
+					syncDownloadMaster.getDownloadMasterTableID()) > 0 ? 1 : 0;
+		}
 		// get query to insert/update data in local db
 		String query = getQueryToInsertUpdateMasterInLocalDB(syncDownloadMaster);
 
 		if (masterDataList != null && query != null) {
+			if (stopTBLaptop && UserMasterDownloadService.ROLE_MAPPING_TABLE
+					.equalsIgnoreCase(syncDownloadMaster.getTableName()))
+				userMasterDownloadService.freeRoleMappingIds(syncDownloadMaster.getVanColumnName(), masterDataList);
 			int[] i = dataSyncRepository.updateLatestMasterInLocal(query, masterDataList);
 			if (i.length == masterDataList.size()) {
 				int j = syncDownloadMasterRepo.updateTableSyncDownloadMasterForLastDownloadDate(
@@ -360,6 +426,7 @@ import com.iemr.mmu.utils.mapper.InputMapper;
 				.floor(((DownloadDataFromServerImpl.progressCounter * 100) / DownloadDataFromServerImpl.totalCounter)));
 		resultMap.put("failedMasterCount", DownloadDataFromServerImpl.failedCounter);
 		resultMap.put("failedMasters", DownloadDataFromServerImpl.failedMasters);
+		resultMap.put("failedReasons", DownloadDataFromServerImpl.failedReasons);
 
 		return resultMap;
 	}
