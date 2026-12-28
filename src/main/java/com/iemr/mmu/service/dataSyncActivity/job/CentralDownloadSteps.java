@@ -27,6 +27,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -206,8 +208,11 @@ public class CentralDownloadSteps {
 			ctx.report(item, counts[0], Math.max(0, counts[1] - counts[2]), Math.min(counts[2], counts[1]));
 		});
 		String failed = DownloadDataFromServerImpl.getFailedMasterNames();
-		if (!failed.isBlank())
-			item.setReasonIfFirst("Not downloaded: " + failed);
+		// the most important first, because a long text is cut off at its end
+		item.setReasonIfFirst(Stream
+				.of(DownloadDataFromServerImpl.getRejectionReasons(),
+						failed.isBlank() ? "" : "Not downloaded: " + failed, DownloadDataFromServerImpl.getWarningsText())
+				.filter(text -> !text.isBlank()).collect(Collectors.joining(". ")));
 	}
 
 	private void downSync(SyncContext ctx, SyncRun.Item item) throws Exception {

@@ -23,6 +23,7 @@ package com.iemr.mmu.service.dataSyncActivity.job;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -30,6 +31,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -59,6 +61,10 @@ class CentralDownloadStepsTest {
 		downSync = mock(DownSyncDataFromServerImpl.class);
 		repo = mock(DataSyncRepository.class);
 		when(repo.getVanProviderServiceMapID(403)).thenReturn(1726);
+
+		// static, so another test class can leave them behind; with other values the masters step would wait
+		for (String counter : List.of("totalCounter", "progressCounter", "failedCounter"))
+			ReflectionTestUtils.setField(DownloadDataFromServerImpl.class, counter, 0);
 
 		steps = new CentralDownloadSteps();
 		ReflectionTestUtils.setField(steps, "nikshaySyncStatusService", nikshay);
@@ -164,5 +170,38 @@ class CentralDownloadStepsTest {
 		assertTrue(CentralDownloadSteps.isNoConnection(new java.net.UnknownHostException("central")));
 		assertFalse(CentralDownloadSteps.isNoConnection(new IllegalStateException("bad data")));
 		assertThrows(IllegalArgumentException.class, () -> steps.forScope(SyncRun.Scope.UPLOAD));
+	}
+
+	/** STOP-966: the screen of the sync job shows only this text. */
+	@Test
+	@SuppressWarnings("unchecked")
+	void theMastersDownloadShowsWhyUsersWereRejectedAndWhatToDo() throws Exception {
+		Class<?> download = DownloadDataFromServerImpl.class;
+		Map<String, String> reasons = (Map<String, String>) ReflectionTestUtils.getField(download, "failedReasons");
+		List<String> warnings = (List<String>) ReflectionTestUtils.getField(download, "warnings");
+		try {
+			ReflectionTestUtils.setField(download, "failedMasters", new StringBuilder("m_User | "));
+			reasons.put("m_User", "a: employee ID is E1 on this laptop, E2 on central");
+			warnings.add("c is not on central");
+			assertEquals("a: employee ID is E1 on this laptop, E2 on central. Not downloaded: m_User | . c is not on central",
+					run(SyncRun.Scope.MASTERS).getFirstReason());
+			warnings.clear();
+
+			ReflectionTestUtils.setField(download, "failedMasters", new StringBuilder());
+			reasons.clear();
+			warnings.add("b is not on central");
+			setUp();
+			SyncRun.Item item = run(SyncRun.Scope.MASTERS);
+			assertEquals("b is not on central", item.getFirstReason());
+			assertEquals(SyncRun.ItemStatus.DONE, item.getStatus());
+
+			warnings.clear();
+			setUp();
+			assertNull(run(SyncRun.Scope.MASTERS).getFirstReason());
+		} finally {
+			reasons.clear();
+			warnings.clear();
+			ReflectionTestUtils.setField(download, "failedMasters", null);
+		}
 	}
 }
