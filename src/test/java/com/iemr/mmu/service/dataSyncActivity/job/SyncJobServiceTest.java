@@ -419,9 +419,8 @@ class SyncJobServiceTest {
 	}
 
 	@Test
-	void aServerThatIsNotAVanCountsNothingAsWaiting() throws Exception {
-		// no central connection kept, and not exactly one van of its own: a central server
-		when(vans.getVanID()).thenReturn(new java.util.ArrayList<>());
+	void aCentralServerCountsNothingAsWaiting() throws Exception {
+		ReflectionTestUtils.setField(service, "centralServerSetting", "true");
 
 		JSONObject status = service.status();
 		JSONObject summary = service.summary();
@@ -434,21 +433,13 @@ class SyncJobServiceTest {
 	}
 
 	@Test
-	void aServerWithOneVanOfItsOwnIsAVan() throws Exception {
-		TempVan own = new TempVan();
-		own.setVanID(77);
-		when(vans.getVanID()).thenReturn(new java.util.ArrayList<>(java.util.List.of(own)));
-		when(pending.summary()).thenReturn(new JSONObject().put("records", 7).put("documents", 0).put("needsAttention", 0));
-
-		assertTrue(service.status().getBoolean("van"));
-		assertEquals(7, service.summary().getLong("pendingRecords"));
-	}
-
-	@Test
-	void aServerThatKeepsACentralConnectionIsAVan() throws Exception {
-		when(centralAuth.isEnabled()).thenReturn(true);
-		when(vans.getVanID()).thenReturn(new java.util.ArrayList<>());
-
-		assertTrue(service.summary().getBoolean("van"));
+	void aServerNotMarkedAsCentralIsAVan() throws Exception {
+		when(pending.summary())
+				.thenReturn(new JSONObject().put("records", 7).put("documents", 0).put("needsAttention", 0));
+		for (String setting : new String[] { "false", "", "@env.IS_CENTRAL_SERVER@", null }) {
+			ReflectionTestUtils.setField(service, "centralServerSetting", setting);
+			assertTrue(service.status().getBoolean("van"), "setting: " + setting);
+			assertEquals(7, service.summary().getLong("pendingRecords"));
+		}
 	}
 }

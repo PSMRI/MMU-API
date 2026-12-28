@@ -197,24 +197,17 @@ public class SyncJobService {
 		}
 	}
 
-	// how long the answer to "is this server a van" is kept; the van row can be added while the server runs
-	static final long VAN_CHECK_KEEP_MS = 300_000;
-	private volatile Boolean van;
-	private volatile long vanCheckedAt;
+	// IS_CENTRAL_SERVER=true marks a central server, as it does for FLW-API. Read as text: a build without the
+	// variable leaves "@env.IS_CENTRAL_SERVER@" here, which must not stop the service and counts as not central.
+	@Value("${is.central.server:false}")
+	private String centralServerSetting;
 
 	/**
-	 * True on a van or camp laptop: a server that keeps a central connection, or one that names exactly one van
-	 * as its own. A central server does neither. Nothing waits for upload on a central server, so its rows are
-	 * not counted there.
+	 * True on a van or camp laptop, which is every server not marked as a central server. Nothing waits for
+	 * upload on a central server, so its rows are not counted there.
 	 */
 	public boolean isVan() {
-		Boolean known = van;
-		if (known != null && System.currentTimeMillis() - vanCheckedAt < VAN_CHECK_KEEP_MS)
-			return known;
-		boolean answer = centralAuthService.isEnabled() || theVanOfThisServer() != null;
-		van = answer;
-		vanCheckedAt = System.currentTimeMillis();
-		return answer;
+		return centralServerSetting == null || !"true".equalsIgnoreCase(centralServerSetting.trim());
 	}
 
 	private JSONObject pendingHere() {
