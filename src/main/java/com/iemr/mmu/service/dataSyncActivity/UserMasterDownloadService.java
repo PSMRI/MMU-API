@@ -107,7 +107,7 @@ public class UserMasterDownloadService {
 	/**
 	 * Text columns where FLW-API writes the user ID. In other tables such a column holds the user name, which does
 	 * not change. For requests of the tablet the "user name" of the login token is the user ID, so these can hold
-	 * both: only a value that is exactly the old ID is changed.
+	 * both: only a value that is exactly the old ID is changed. If that is a user name too, the download stops.
 	 */
 	private static final Set<String> TEXT_USER_ID_COLUMNS = Set.of("tb_screening.created_by",
 			"tb_suspected.created_by", "t_benvisitdetail.createdby", "tb_confirmed_cases.created_by",
@@ -150,9 +150,12 @@ public class UserMasterDownloadService {
 		String holds(String mapColumn) {
 			if (!text)
 				return "t.`" + column + "` = m." + mapColumn;
-			String same = "CAST(t.`" + column + "` AS BINARY) = CAST(m." + mapColumn + " AS BINARY)";
-			// "7" can also be the user named 7
-			return ASHA_PROFILE_USER_ID.equalsIgnoreCase(table + "." + column) ? same : same + " AND m.IsUserName = 0";
+			return "CAST(t.`" + column + "` AS BINARY) = CAST(m." + mapColumn + " AS BINARY)";
+		}
+
+		/** True when the column can hold a user name as well: "7" is then user ID 7 or the user named 7. */
+		boolean canHoldUserName() {
+			return text && !ASHA_PROFILE_USER_ID.equalsIgnoreCase(table + "." + column);
 		}
 
 		String valueOf(String mapColumn) {
@@ -397,9 +400,6 @@ public class UserMasterDownloadService {
 		for (String users : List.of(USERS, STAGING))
 			jdbc.update("UPDATE " + MAP + " m JOIN " + users
 					+ " u ON CAST(TRIM(u.UserName) AS BINARY) = CAST(m.OldID AS BINARY) SET m.IsUserName = 1");
-		List<Integer> names = jdbc.queryForList("SELECT OldID FROM " + MAP + " WHERE IsUserName = 1", Integer.class);
-		if (!names.isEmpty())
-			logger.warn("User IDs that are also a user name, left as they are in created by and modified by: {}", names);
 	}
 
 	/**
@@ -414,6 +414,8 @@ public class UserMasterDownloadService {
 		List<Object> logValues = new ArrayList<>(List.of(runId, c.schema(), c.table(), c.column()));
 		if (c.hasVanId())
 			logValues.add(vanID);
+		if (c.canHoldUserName())
+			checkNotAlsoAUserName(jdbc, c, ownRows, van);
 		String rowKey = c.key().isEmpty() ? "NULL"
 				: "CONCAT_WS(',', " + c.key().stream().map(k -> "t.`" + k + "`").collect(Collectors.joining(", ")) + ")";
 		int rows = jdbc.update("INSERT INTO " + REMAP_ROW_LOG
@@ -426,6 +428,16 @@ public class UserMasterDownloadService {
 				+ " = " + c.valueOf("TempID") + ownRows, van);
 		jdbc.update("UPDATE " + c.qualifiedTable() + " t JOIN " + MAP + " m ON " + c.holds("TempID") + " SET " + column
 				+ " = " + c.valueOf("NewID") + (c.uploaded() ? ", t.Processed = 'N'" : ""));
+	}
+
+	/** Whose record it is cannot be told then. Changed or not, it could end up with another user. */
+	private static void checkNotAlsoAUserName(JdbcTemplate jdbc, UserIdColumn c, String ownRows, Object[] van) {
+		List<Integer> unclear = jdbc.queryForList("SELECT DISTINCT m.OldID FROM " + c.qualifiedTable() + " t JOIN " + MAP
+				+ " m ON " + c.holds("OldID") + " AND m.IsUserName = 1" + ownRows + " ORDER BY m.OldID", Integer.class,
+				van);
+		if (!unclear.isEmpty())
+			throw new UserMasterRejectedException("User ID " + unclear.get(0) + " must change, but it is also a user name: "
+					+ c.table() + "." + c.column() + " has records that can belong to either. Change that user name first");
 	}
 
 	/** As above; the temporary IDs are negative here, a high one would push up the next UserID MySQL hands out. */
