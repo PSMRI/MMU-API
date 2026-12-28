@@ -197,6 +197,31 @@ public class SyncJobService {
 		}
 	}
 
+	// how long the answer to "is this server a van" is kept; a master download can name the van at any time
+	static final long VAN_CHECK_KEEP_MS = 300_000;
+	private volatile Boolean van;
+	private volatile long vanCheckedAt;
+
+	/**
+	 * True on a van or camp laptop: a server that keeps a central connection, or one that names exactly one van
+	 * as its own. A central server does neither. Nothing waits for upload on a central server, so its rows are
+	 * not counted there.
+	 */
+	public boolean isVan() {
+		Boolean known = van;
+		if (known != null && System.currentTimeMillis() - vanCheckedAt < VAN_CHECK_KEEP_MS)
+			return known;
+		boolean answer = centralAuthService.isEnabled() || theVanOfThisServer() != null;
+		van = answer;
+		vanCheckedAt = System.currentTimeMillis();
+		return answer;
+	}
+
+	private JSONObject pendingHere() {
+		return isVan() ? pendingCounter.summary()
+				: new JSONObject().put("records", 0).put("documents", 0).put("needsAttention", 0);
+	}
+
 	/** Starts a run and waits for it. Throws SyncAlreadyRunningException when another run is active. */
 	public SyncRun startAndWait(SyncRun.Scope scope, SyncRun.Trigger trigger, String user, Integer vanID,
 			String serverKey) throws SyncNotConnectedException, SyncAlreadyRunningException, InterruptedException {
@@ -326,7 +351,8 @@ public class SyncJobService {
 		String error = centralAuthService.getLastError();
 		connection.put("lastError", error == null ? JSONObject.NULL : error);
 		s.put("connection", connection);
-		s.put("pending", pendingCounter.summary());
+		s.put("van", isVan());
+		s.put("pending", pendingHere());
 		try {
 			s.put("benId", benIdAutoTopUpService.status());
 		} catch (Exception e) {
@@ -365,7 +391,8 @@ public class SyncJobService {
 			s.put("total", run.getTotal());
 			s.put("done", run.getDone());
 		}
-		JSONObject pending = pendingCounter.summary();
+		s.put("van", isVan());
+		JSONObject pending = pendingHere();
 		s.put("pendingRecords", pending.optLong("records"));
 		s.put("pendingDocuments", pending.optLong("documents"));
 		s.put("needsAttention", pending.optLong("needsAttention"));

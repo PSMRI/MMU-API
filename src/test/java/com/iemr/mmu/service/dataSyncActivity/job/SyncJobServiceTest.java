@@ -417,4 +417,38 @@ class SyncJobServiceTest {
 		service.status();
 		verify(store, org.mockito.Mockito.times(2)).lastSentBySection();
 	}
+
+	@Test
+	void aServerThatIsNotAVanCountsNothingAsWaiting() throws Exception {
+		// no central connection kept, and not exactly one van of its own: a central server
+		when(vans.getVanID()).thenReturn(new java.util.ArrayList<>());
+
+		JSONObject status = service.status();
+		JSONObject summary = service.summary();
+
+		assertFalse(status.getBoolean("van"));
+		assertEquals(0, status.getJSONObject("pending").getLong("records"));
+		assertFalse(summary.getBoolean("van"));
+		assertEquals(0, summary.getLong("pendingRecords"));
+		verify(pending, never()).summary();
+	}
+
+	@Test
+	void aServerWithOneVanOfItsOwnIsAVan() throws Exception {
+		TempVan own = new TempVan();
+		own.setVanID(77);
+		when(vans.getVanID()).thenReturn(new java.util.ArrayList<>(java.util.List.of(own)));
+		when(pending.summary()).thenReturn(new JSONObject().put("records", 7).put("documents", 0).put("needsAttention", 0));
+
+		assertTrue(service.status().getBoolean("van"));
+		assertEquals(7, service.summary().getLong("pendingRecords"));
+	}
+
+	@Test
+	void aServerThatKeepsACentralConnectionIsAVan() throws Exception {
+		when(centralAuth.isEnabled()).thenReturn(true);
+		when(vans.getVanID()).thenReturn(new java.util.ArrayList<>());
+
+		assertTrue(service.summary().getBoolean("van"));
+	}
 }
