@@ -417,4 +417,29 @@ class SyncJobServiceTest {
 		service.status();
 		verify(store, org.mockito.Mockito.times(2)).lastSentBySection();
 	}
+
+	@Test
+	void aCentralServerCountsNothingAsWaiting() throws Exception {
+		ReflectionTestUtils.setField(service, "centralServerSetting", "true");
+
+		JSONObject status = service.status();
+		JSONObject summary = service.summary();
+
+		assertFalse(status.getBoolean("van"));
+		assertEquals(0, status.getJSONObject("pending").getLong("records"));
+		assertFalse(summary.getBoolean("van"));
+		assertEquals(0, summary.getLong("pendingRecords"));
+		verify(pending, never()).summary();
+	}
+
+	@Test
+	void aServerNotMarkedAsCentralIsAVan() throws Exception {
+		when(pending.summary())
+				.thenReturn(new JSONObject().put("records", 7).put("documents", 0).put("needsAttention", 0));
+		for (String setting : new String[] { "false", "", "@env.IS_CENTRAL_SERVER@", null }) {
+			ReflectionTestUtils.setField(service, "centralServerSetting", setting);
+			assertTrue(service.status().getBoolean("van"), "setting: " + setting);
+			assertEquals(7, service.summary().getLong("pendingRecords"));
+		}
+	}
 }
